@@ -281,6 +281,42 @@ def strip_generic_header(content: str) -> str:
     return "\n".join(body_lines).strip()
 
 
+def clean_false_positive_text(text: str) -> str:
+    """剥离布尔 false 字段与中文否定短语，避免去噪、污染评分与阻塞检测误报。"""
+    if not text:
+        return ""
+    cleaned = re.sub(
+        r'"[A-Za-z0-9_]*blocked[A-Za-z0-9_]*"\s*:\s*false\b',
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r'\b[A-Za-z0-9_]*blocked[A-Za-z0-9_]*\s*[:=]\s*false\b',
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r'"[A-Za-z0-9_]*captcha[A-Za-z0-9_]*"\s*:\s*false\b',
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r'\b[A-Za-z0-9_]*captcha[A-Za-z0-9_]*\s*[:=]\s*false\b',
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"(?:未|无|没有|无需|免|非|不|零)(?:触发|检测到|出现|遇到|存在|需要|命中)?(?:任何)?(?:风控|验证码|滑块|扫码|登录|阻塞|拦截)",
+        "",
+        cleaned,
+    )
+    return cleaned
+
+
 def is_high_signal_generic(content: str, exclude_receipts: bool = False) -> bool:
     """判断 GENERIC 条目是否为需要监工关注的高信号输出（自动过滤纯文件读写回执噪音）。"""
     if not content:
@@ -293,8 +329,8 @@ def is_high_signal_generic(content: str, exclude_receipts: bool = False) -> bool
     if body.startswith(("Showing lines ", "Applied ", "Made ", "Successfully wrote")):
         return False
 
-    low = body.lower()
-    if "command exited with code 0" in low:
+    raw_low = body.lower()
+    if "command exited with code 0" in raw_low:
         # 正常退出码 0 绝不穿透到下方 error_keywords，也不误吞含 command exited with code 0 的拼接文本
         strong_signals = (
             "traceback (most recent call last)",
@@ -305,10 +341,11 @@ def is_high_signal_generic(content: str, exclude_receipts: bool = False) -> bool
             "\"blocked\": true",
             "\"status\": \"blocked\"",
         )
-        return any(s in low for s in strong_signals)
-    if "command exited with code" in low:
+        return any(s in raw_low for s in strong_signals)
+    if "command exited with code" in raw_low:
         return True
 
+    low = clean_false_positive_text(body).lower()
     error_keywords = (
         "error",
         "traceback",
@@ -316,7 +353,9 @@ def is_high_signal_generic(content: str, exclude_receipts: bool = False) -> bool
         "failed",
         "blocked",
         "失败",
-        "验证",
+        "验证码",
+        "验证失败",
+        "校验失败",
         "风控",
         "超时",
         "拒绝",
@@ -326,7 +365,7 @@ def is_high_signal_generic(content: str, exclude_receipts: bool = False) -> bool
         return True
     if not exclude_receipts:
         receipt_keywords = ("message sent to", "task id")
-        if any(k in low for k in receipt_keywords):
+        if any(k in raw_low for k in receipt_keywords):
             return True
     return False
 
@@ -347,11 +386,11 @@ def is_generic_error_signal(obj: Dict[str, Any]) -> bool:
     if body.startswith(("Showing lines ", "Applied ", "Made ", "Successfully wrote")):
         return False
 
-    low = body.lower()
-    if "command exited with code" in low and "command exited with code 0" not in low:
+    raw_low = body.lower()
+    if "command exited with code" in raw_low and "command exited with code 0" not in raw_low:
         return True
 
-    if "command exited with code 0" in low:
+    if "command exited with code 0" in raw_low:
         strong_runtime_errors = (
             "traceback (most recent call last)",
             "syntaxerror:",
@@ -364,9 +403,10 @@ def is_generic_error_signal(obj: Dict[str, Any]) -> bool:
             "\"blocked\": true",
             "\"status\": \"blocked\"",
         )
-        return any(k in low for k in strong_runtime_errors)
+        return any(k in raw_low for k in strong_runtime_errors)
 
-    # 其他非命令类的工具报错文本
+    # 其他非命令类的工具报错文本（先剥离 false 布尔与中文否定短语再匹配）
+    low = clean_false_positive_text(body).lower()
     direct_error_markers = (
         "traceback (most recent call last)",
         "error:",
@@ -661,9 +701,10 @@ def analyze_context_health(
         elif ev_type == "GENERIC":
             content = str(obj.get("content") or "")
             low = content.lower()
-            if "command exited with code" in low and "command exited with code 0" not in low:
+            is_nonzero = "command exited with code" in low and "command exited with code 0" not in low
+            if is_nonzero:
                 nonzero_exit_count_recent += 1
-            if is_generic_error_signal(obj):
+            elif is_generic_error_signal(obj):
                 high_signal_error_count_recent += 1
 
     cycle_tool_calls: List[Dict[str, Any]] = []
@@ -819,6 +860,75 @@ def analyze_context_health(
     }
 
 
+def extract_conversation_obj(rpc_data: Dict[str, Any]) -> Dict[str, Any]:
+    """兼容从 GetConversation / CreateConversation 返回中提取 Conversation 对象。"""
+    if not isinstance(rpc_data, dict):
+        return {}
+    conv = rpc_data.get("conversation")
+    if isinstance(conv, dict):
+        return conv
+    if "id" in rpc_data:
+        return rpc_data
+    return {}
+
+
+def extract_conv_title(conv: Dict[str, Any], max_len: int = 80) -> str:
+    """提取对话标题：优先 annotations.title，缺失时兜底 state.summary。"""
+    if not isinstance(conv, dict):
+        return ""
+    ann = conv.get("annotations")
+    if isinstance(ann, dict):
+        title = str(ann.get("title") or "").strip()
+        if title:
+            return title
+    state = conv.get("state")
+    if isinstance(state, dict):
+        summary = re.sub(r"\s+", " ", str(state.get("summary") or "")).strip()
+        if summary:
+            return truncate_text(summary, max_len, compact=True)
+    return ""
+
+
+def fetch_child_conversations(main_id: str, side_id: str = "") -> Dict[str, Any]:
+    """查询主对话名下直属子会话，识别运行中的子代理（排除主对话自身与当前侧边会话）。"""
+    if not main_id:
+        return {"children": [], "active_children": []}
+    resp = call_conversation_service(
+        "ListConversations",
+        {"parentConversationId": main_id, "pageSize": 20},
+        timeout=6,
+    )
+    if not isinstance(resp, dict):
+        return {"children": [], "active_children": []}
+    if "error" in resp:
+        return {"children": [], "active_children": [], "error": resp["error"]}
+
+    raw_list = resp.get("conversations")
+    if not isinstance(raw_list, list):
+        return {"children": [], "active_children": []}
+
+    children: List[Dict[str, str]] = []
+    active_children: List[Dict[str, str]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        if not cid or cid == main_id or (side_id and cid == side_id):
+            continue
+        state = item.get("state") if isinstance(item.get("state"), dict) else {}
+        run_state = str(state.get("runState") or "")
+        entry = {
+            "id": cid,
+            "title": extract_conv_title(item, max_len=60),
+            "run_state": run_state,
+            "update_time": str(state.get("updateTime") or ""),
+        }
+        children.append(entry)
+        if run_state == "RUN_STATE_RUNNING":
+            active_children.append(entry)
+    return {"children": children, "active_children": active_children}
+
+
 def build_status_payload(
     ctx: Dict[str, Any],
     rpc_data: Dict[str, Any],
@@ -827,13 +937,10 @@ def build_status_payload(
     max_step: int,
     conv_dir: str = "",
     profile: Optional[Dict[str, Any]] = None,
+    active_children: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """组装 status 子命令的输出结构。"""
-    conv = rpc_data.get("conversation") if isinstance(rpc_data, dict) else None
-    if not isinstance(conv, dict) and isinstance(rpc_data, dict) and "id" in rpc_data:
-        conv = rpc_data
-
-    ann = conv.get("annotations", {}) if isinstance(conv, dict) else {}
+    conv = extract_conversation_obj(rpc_data)
     state = conv.get("state", {}) if isinstance(conv, dict) else {}
 
     last_reply_step = None
@@ -861,7 +968,12 @@ def build_status_payload(
     }
 
     run_state_val = state.get("runState", "")
-    full_watchdog = analyze_watchdog(events, conv_dir, run_state_val)
+    full_watchdog = analyze_watchdog(
+        events,
+        conv_dir,
+        run_state_val,
+        active_children=active_children,
+    )
     latest_log_brief = None
     if full_watchdog["latest_task_logs"]:
         top_log = full_watchdog["latest_task_logs"][0]
@@ -874,8 +986,15 @@ def build_status_payload(
         "diagnosis": full_watchdog["diagnosis"],
         "last_event_at": full_watchdog["last_event_at"],
         "idle_seconds": full_watchdog["idle_seconds"],
+        "effective_idle_seconds": full_watchdog["effective_idle_seconds"],
+        "active_children_count": len(full_watchdog["active_children"]),
         "latest_task_log": latest_log_brief,
         "blocking_signals": full_watchdog["blocking_signals"],
+    }
+
+    dispatch_readiness = {
+        "accepts_live_message": run_state_val == "RUN_STATE_RUNNING",
+        "warning": full_watchdog["idle_wakeup_warning"],
     }
 
     side_traj = is_side_trajectory_error(rpc_data)
@@ -885,13 +1004,14 @@ def build_status_payload(
         "is_side_chat": bool(ctx["is_side_chat"] or side_traj),
         "main_run_state": run_state_val,
         "main_update_time": state.get("updateTime", ""),
-        "main_title": ann.get("title", ""),
+        "main_title": extract_conv_title(conv),
         "main_summary": state.get("summary", ""),
         "transcript_path": transcript_path or "",
         "transcript_lines": len(events),
         "max_step": max_step,
         "last_reply_step": last_reply_step,
         "last_reply_time": last_reply_time,
+        "dispatch_readiness": dispatch_readiness,
         "context_health": compact_health,
         "watchdog": compact_watchdog,
         "workflow_hints": (
@@ -914,10 +1034,20 @@ def cmd_status(args: argparse.Namespace) -> int:
     main_id = ctx["main_conversation_id"]
     profile = load_profile(ctx["app_data_dir"])
     rpc_data = fetch_conversation_state(main_id)
+    child_info = fetch_child_conversations(main_id, ctx["side_conversation_id"])
     t_path = find_transcript_path(ctx["brain_root"], main_id)
     events, max_step = load_transcript(t_path)
     conv_dir = os.path.join(ctx["brain_root"], main_id) if main_id else ""
-    payload = build_status_payload(ctx, rpc_data, t_path, events, max_step, conv_dir=conv_dir, profile=profile)
+    payload = build_status_payload(
+        ctx,
+        rpc_data,
+        t_path,
+        events,
+        max_step,
+        conv_dir=conv_dir,
+        profile=profile,
+        active_children=child_info.get("active_children"),
+    )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
@@ -925,10 +1055,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 def extract_basic_conv_info(rpc_data: Dict[str, Any]) -> Tuple[str, str, bool]:
     """轻量提取 runState、main_title 与 side_trajectory 标记（不触发健康/看门狗全量计算）。"""
     conv = extract_conversation_obj(rpc_data)
-    ann = conv.get("annotations", {}) if isinstance(conv, dict) else {}
     state = conv.get("state", {}) if isinstance(conv, dict) else {}
     run_state = str(state.get("runState") or rpc_data.get("error") or "UNKNOWN")
-    main_title = str(ann.get("title") or "")
+    main_title = extract_conv_title(conv)
     side_traj = is_side_trajectory_error(rpc_data)
     return run_state, main_title, side_traj
 
@@ -1054,6 +1183,7 @@ def cmd_brief(args: argparse.Namespace) -> int:
     main_id = ctx["main_conversation_id"]
     profile = load_profile(ctx["app_data_dir"])
     rpc_data = fetch_conversation_state(main_id)
+    child_info = fetch_child_conversations(main_id, ctx["side_conversation_id"])
     t_path = find_transcript_path(ctx["brain_root"], main_id)
     events, max_step = load_transcript(t_path)
     conv_dir = os.path.join(ctx["brain_root"], main_id) if main_id else ""
@@ -1063,7 +1193,12 @@ def cmd_brief(args: argparse.Namespace) -> int:
     raw_run_state = str(conv.get("state", {}).get("runState", "")) if isinstance(conv, dict) else ""
 
     health = analyze_context_health(events, conv_dir, profile=profile)
-    wd = analyze_watchdog(events, conv_dir, raw_run_state)
+    wd = analyze_watchdog(
+        events,
+        conv_dir,
+        raw_run_state,
+        active_children=child_info.get("active_children"),
+    )
     collected = collect_timeline_and_replies(
         events,
         args.after_step,
@@ -1088,10 +1223,15 @@ def cmd_brief(args: argparse.Namespace) -> int:
         wiki_flag = "Y" if wh.get("uses_project_wiki") else "N"
         print(f"PROFILE: lang={lang} | git={git_flag} | wiki={wiki_flag}")
 
-    idle_str = f"{wd['idle_seconds']}s" if wd["idle_seconds"] is not None else "未知"
+    eff_idle = wd.get("effective_idle_seconds")
+    idle_str = f"{eff_idle}s" if eff_idle is not None else "未知"
     sig_str = ", ".join(wd["blocking_signals"]) if wd["blocking_signals"] else "无"
     top_log = wd["latest_task_logs"][0]["file"] if wd["latest_task_logs"] else "无"
-    print(f"WATCHDOG: {wd['diagnosis']} | idle={idle_str} | signals={sig_str} | latest_log={top_log}")
+    active_sub_cnt = len(wd.get("active_children") or [])
+    sub_part = f" | subagents={active_sub_cnt}" if active_sub_cnt > 0 else ""
+    print(f"WATCHDOG: {wd['diagnosis']} | idle={idle_str}{sub_part} | signals={sig_str} | latest_log={top_log}")
+    if wd.get("idle_wakeup_warning"):
+        print(f"[WARN] {wd['idle_wakeup_warning']}")
 
     reason_brief = health["reasons"][0] if health["reasons"] else ""
     print(
@@ -1206,13 +1346,11 @@ def cmd_health(args: argparse.Namespace) -> int:
     conv_dir = os.path.join(ctx["brain_root"], main_id) if main_id else ""
 
     health = analyze_context_health(events, conv_dir, threshold=args.threshold, profile=profile)
-    conv = rpc_data.get("conversation") if isinstance(rpc_data, dict) else None
-    if not isinstance(conv, dict) and isinstance(rpc_data, dict) and "id" in rpc_data:
-        conv = rpc_data
-    ann = conv.get("annotations", {}) if isinstance(conv, dict) else {}
+    conv = extract_conversation_obj(rpc_data)
     state = conv.get("state", {}) if isinstance(conv, dict) else {}
     side_traj = is_side_trajectory_error(rpc_data)
     run_state = state.get("runState") or rpc_data.get("error") or "UNKNOWN"
+    main_title = extract_conv_title(conv)
 
     if args.json:
         out: Dict[str, Any] = {
@@ -1220,7 +1358,7 @@ def cmd_health(args: argparse.Namespace) -> int:
             "main_conversation_id": main_id,
             "is_side_chat": bool(ctx["is_side_chat"] or side_traj),
             "main_run_state": state.get("runState", ""),
-            "main_title": ann.get("title", ""),
+            "main_title": main_title,
             "max_step": max_step,
             "transcript_path": t_path or "",
             **health,
@@ -1239,8 +1377,8 @@ def cmd_health(args: argparse.Namespace) -> int:
         f"MAIN={main_id} | RUN_STATE={run_state} | MODEL={model_label} | "
         f"HEALTH_LEVEL={health['health_level']} | COMPACTION_SUITABILITY={health['compaction_suitability']}"
     )
-    if ann.get("title"):
-        print(f"TITLE={ann['title']}")
+    if main_title:
+        print(f"TITLE={main_title}")
     if side_traj:
         print(f"[HINT] {SIDE_QUESTION_HINT}")
     print()
@@ -1303,16 +1441,14 @@ def cmd_health(args: argparse.Namespace) -> int:
     return 0
 
 
-def extract_conversation_obj(rpc_data: Dict[str, Any]) -> Dict[str, Any]:
-    """兼容从 GetConversation / CreateConversation 返回中提取 Conversation 对象。"""
-    if not isinstance(rpc_data, dict):
-        return {}
-    conv = rpc_data.get("conversation")
-    if isinstance(conv, dict):
-        return conv
-    if "id" in rpc_data:
-        return rpc_data
-    return {}
+def get_latest_planner_model(events: List[Dict[str, Any]]) -> str:
+    """从 transcript 中提取最近一条有效 PLANNER_RESPONSE 的模型 ID。"""
+    for obj in reversed(events):
+        if obj.get("type") == "PLANNER_RESPONSE":
+            m = str(obj.get("model") or "").strip()
+            if m:
+                return m
+    return ""
 
 
 def cmd_handoff(args: argparse.Namespace) -> int:
@@ -1340,7 +1476,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "error": "未提供非空交接单内容，请传 --prompt / --prompt-file，或显式使用 --empty"}, ensure_ascii=False, indent=2))
             return 1
 
-    # 2. 解析主对话并继承 projectId / environmentId / 标题
+    # 2. 解析主对话并继承 projectId / environmentId / 标题 / 活跃模型
     ctx = resolve_context(args.main_id)
     profile = load_profile(ctx["app_data_dir"])
     main_id = ctx["main_conversation_id"]
@@ -1348,7 +1484,6 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     side_traj = is_side_trajectory_error(rpc_data)
     conv = extract_conversation_obj(rpc_data)
     meta = conv.get("metadata", {}) if isinstance(conv, dict) else {}
-    ann = conv.get("annotations", {}) if isinstance(conv, dict) else {}
 
     meta_project_id = str(meta.get("projectId") or "").strip() if isinstance(meta, dict) else ""
     meta_env_id = str(meta.get("environmentId") or "").strip() if isinstance(meta, dict) else ""
@@ -1367,7 +1502,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         project_source = "none"
         environment_id = ""
 
-    main_title = str(ann.get("title") or "").strip() if isinstance(ann, dict) else ""
+    main_title = extract_conv_title(conv, max_len=80)
     custom_title = (args.title or "").strip()
     if custom_title:
         final_title = custom_title
@@ -1381,10 +1516,28 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     else:
         tags = [t.strip() for t in args.tags.split(",") if t.strip()]
 
+    main_latest_model = ""
+    if main_id:
+        t_path = find_transcript_path(ctx["brain_root"], main_id)
+        main_events, _ = load_transcript(t_path)
+        main_latest_model = get_latest_planner_model(main_events)
+
     prof_model = ""
     if isinstance(profile, dict):
         prof_model = str(profile.get("preferred_handoff_model") or "").strip()
-    model_val = (args.model or prof_model or "pro").strip() or "pro"
+
+    if (args.model or "").strip():
+        model_val = args.model.strip()
+        model_source = "arg"
+    elif main_latest_model:
+        model_val = main_latest_model
+        model_source = "main_conversation.latest_model"
+    elif prof_model:
+        model_val = prof_model
+        model_source = "profile.preferred_handoff_model"
+    else:
+        model_val = "pro"
+        model_source = "default"
 
     payload: Dict[str, Any] = {
         "model": model_val,
@@ -1409,11 +1562,13 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             "dry_run": True,
             "url": url,
             "main_conversation_id": main_id,
+            "model_source": model_source,
             "inherited": {
                 "project_id": project_id,
                 "project_source": project_source,
                 "environment_id": environment_id,
                 "main_title": main_title,
+                "main_latest_model": main_latest_model,
             },
             "payload": payload,
         }
@@ -1441,14 +1596,14 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
     new_conv = extract_conversation_obj(resp_data)
     new_meta = new_conv.get("metadata", {}) if isinstance(new_conv, dict) else {}
-    new_ann = new_conv.get("annotations", {}) if isinstance(new_conv, dict) else {}
     new_state = new_conv.get("state", {}) if isinstance(new_conv, dict) else {}
 
     result = {
         "ok": True,
         "new_conversation_id": new_conv.get("id", ""),
-        "title": new_ann.get("title") or payload.get("title") or new_state.get("summary", ""),
+        "title": extract_conv_title(new_conv) or payload.get("title") or "",
         "model": model_val,
+        "model_source": model_source,
         "project_id": new_meta.get("projectId") or payload.get("projectId", ""),
         "environment_id": new_meta.get("environmentId") or payload.get("environmentId", ""),
         "tags": new_meta.get("tags") or payload.get("tags", []),
@@ -1483,32 +1638,7 @@ def detect_blocking_signals(text: str) -> List[str]:
     if not text:
         return []
 
-    # 剥离如 "blocked": false / "blockedAny":false / "pddBlocked": false 等假阻塞字段
-    cleaned = re.sub(
-        r'"[A-Za-z0-9_]*blocked[A-Za-z0-9_]*"\s*:\s*false\b',
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(
-        r'\b[A-Za-z0-9_]*blocked[A-Za-z0-9_]*\s*[:=]\s*false\b',
-        "",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(
-        r'"[A-Za-z0-9_]*captcha[A-Za-z0-9_]*"\s*:\s*false\b',
-        "",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    # 剥离常见中文否定短语，防止将“未触发风控”“无验证码”等正常放行结果误判为阻塞
-    cleaned = re.sub(
-        r"(?:未|无|没有|无需|免|非|不|零)(?:触发|检测到|出现|遇到|存在|需要|命中)?(?:任何)?(?:风控|验证码|滑块|扫码|登录|阻塞|拦截)",
-        "",
-        cleaned,
-    )
-
+    cleaned = clean_false_positive_text(text)
     low = cleaned.lower()
     patterns: List[Tuple[str, str]] = [
         ("验证码/captcha", r"(验证码|captcha)"),
@@ -1524,6 +1654,72 @@ def detect_blocking_signals(text: str) -> List[str]:
         if re.search(pat, low, flags=re.IGNORECASE):
             found.append(label)
     return found
+
+
+def detect_pending_user_interaction(events: List[Dict[str, Any]]) -> List[str]:
+    """识别 transcript 末尾尚未返回结果的阻塞式人工交互工具调用（ask_question / RequestFeedback）。"""
+    if not events:
+        return []
+    last_p_idx = -1
+    for idx in range(len(events) - 1, -1, -1):
+        if events[idx].get("type") == "PLANNER_RESPONSE":
+            last_p_idx = idx
+            break
+    if last_p_idx < 0:
+        return []
+
+    tail_after = events[last_p_idx + 1:]
+    if any(ev.get("type") == "USER_INPUT" for ev in tail_after):
+        return []
+
+    tcs = events[last_p_idx].get("tool_calls") or []
+    if not isinstance(tcs, list) or not tcs:
+        return []
+
+    post_results = sum(1 for ev in tail_after if ev.get("type") in ("GENERIC", "ERROR_MESSAGE"))
+    if post_results >= len(tcs):
+        return []
+
+    signals: List[str] = []
+    for tc in tcs:
+        if not isinstance(tc, dict):
+            continue
+        name = str(tc.get("name") or "").strip()
+        if name == "ask_question" and "等待用户回答 ask_question" not in signals:
+            signals.append("等待用户回答 ask_question")
+        elif name in ("write_file", "edit_file"):
+            args_dict = parse_tool_args(tc.get("args"))
+            art_meta = args_dict.get("ArtifactMetadata")
+            if isinstance(art_meta, dict) and art_meta.get("RequestFeedback") is True:
+                sig = "等待用户审阅计划/产物 (RequestFeedback)"
+                if sig not in signals:
+                    signals.append(sig)
+    return signals
+
+
+def detect_unconsumed_message_while_idle(
+    events: List[Dict[str, Any]],
+    run_state: str,
+    max_step: int,
+    sent_after_step: Optional[int] = None,
+) -> bool:
+    """在主对话处于 RUN_STATE_IDLE 时，快速检测 send_message 派单是否未被自动唤醒消费。"""
+    if run_state != "RUN_STATE_IDLE":
+        return False
+    if sent_after_step is not None and max_step <= sent_after_step:
+        return True
+
+    last_p_idx = -1
+    for idx in range(len(events) - 1, -1, -1):
+        if events[idx].get("type") == "PLANNER_RESPONSE":
+            last_p_idx = idx
+            break
+    for ev in events[last_p_idx + 1:]:
+        if ev.get("type") == "SYSTEM_MESSAGE":
+            content = str(ev.get("content") or "")
+            if "[Message]" in content:
+                return True
+    return False
 
 
 def read_file_tail(filepath: str, max_bytes: int = 32768, tail_lines: int = 20) -> str:
@@ -1555,13 +1751,23 @@ def analyze_watchdog(
     run_state: str,
     stall_minutes: int = 5,
     tail_lines: int = 20,
+    active_children: Optional[List[Dict[str, str]]] = None,
+    sent_after_step: Optional[int] = None,
+    now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """分析主对话停滞时间、最新任务日志及人工介入/阻塞信号。"""
+    """分析主对话停滞时间、后台任务活跃度、子代理状态、人工交互阻塞与 IDLE 未唤醒问题。"""
     eff_stall_min = stall_minutes if isinstance(stall_minutes, int) and stall_minutes > 0 else 5
     eff_tail_lines = tail_lines if isinstance(tail_lines, int) and tail_lines > 0 else 20
+    now_epoch = float(now_ts) if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    active_children_list = list(active_children) if active_children else []
 
+    max_step = -1
     last_event_at = ""
     last_dt: Optional[datetime] = None
+    for obj in events:
+        step_idx = obj.get("step_index")
+        if isinstance(step_idx, int) and step_idx > max_step:
+            max_step = step_idx
     for obj in reversed(events):
         ts = str(obj.get("created_at") or "").strip()
         if ts:
@@ -1573,7 +1779,7 @@ def analyze_watchdog(
 
     idle_seconds: Optional[int] = None
     if last_dt is not None:
-        diff_sec = int((datetime.now(timezone.utc) - last_dt).total_seconds())
+        diff_sec = int(now_epoch - last_dt.timestamp())
         idle_seconds = max(0, diff_sec)
 
     tasks_dir = os.path.join(conv_dir, ".system_generated", "tasks") if conv_dir else ""
@@ -1597,50 +1803,107 @@ def analyze_watchdog(
     for obj in events:
         if obj.get("type") in ("SYSTEM_MESSAGE", "GENERIC"):
             ev_txt = str(obj.get("content") or "")
-            for m in re.finditer(r'Task id "[^"]*/(task-\d+)" finished', ev_txt):
+            for m in re.finditer(r'Task id "[^"]*/([^/"]+)" finished', ev_txt):
                 finished_tasks.add(m.group(1))
             for m in re.finditer(r'(task-\d+)[^\n]*finished with result', ev_txt):
                 finished_tasks.add(m.group(1))
 
     non_empty_logs.sort(key=lambda x: x[0], reverse=True)
-    latest_task_logs: List[Dict[str, Any]] = []
+    unfinished_logs = [item for item in non_empty_logs if os.path.splitext(item[1])[0] not in finished_tasks]
+    finished_logs = [item for item in non_empty_logs if os.path.splitext(item[1])[0] in finished_tasks]
+
     all_signals: List[str] = []
     seen_signals = set()
 
-    for mtime, fn, size_bytes, fp in non_empty_logs[:2]:
+    def _add_signal(sig: str) -> None:
+        if sig and sig not in seen_signals:
+            seen_signals.add(sig)
+            all_signals.append(sig)
+
+    active_task_log_idle_seconds: Optional[int] = None
+    unfinished_records: List[Dict[str, Any]] = []
+    for mtime, fn, size_bytes, fp in unfinished_logs[:5]:
         tail_text = read_file_tail(fp, tail_lines=eff_tail_lines)
-        task_key = os.path.splitext(fn)[0]
-        is_finished = task_key in finished_tasks
         is_stale = bool(last_dt is not None and mtime < last_dt.timestamp() - 300)
+        log_idle = max(0, int(now_epoch - mtime))
+        if active_task_log_idle_seconds is None or log_idle < active_task_log_idle_seconds:
+            active_task_log_idle_seconds = log_idle
 
         signals = detect_blocking_signals(tail_text)
-        if not is_finished and not is_stale:
-            for sig in signals:
-                if sig not in seen_signals:
-                    seen_signals.add(sig)
-                    all_signals.append(sig)
+        # 未完成任务即使久未刷新，也必须保留其阻塞信号，不得因 is_stale 吞掉真实卡死信息
+        for sig in signals:
+            _add_signal(sig)
 
         mtime_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
-        latest_task_logs.append({
+        unfinished_records.append({
             "file": fn,
             "size_bytes": size_bytes,
             "mtime": mtime_str,
-            "is_finished": is_finished,
+            "is_finished": False,
             "is_stale": is_stale,
             "blocking_signals": signals,
             "tail_preview": truncate_text(tail_text, 1200),
         })
 
-    is_stalled_time = idle_seconds is not None and idle_seconds >= eff_stall_min * 60
+    latest_task_logs: List[Dict[str, Any]] = unfinished_records[:4]
+    if len(latest_task_logs) < 4:
+        need = 4 - len(latest_task_logs)
+        for mtime, fn, size_bytes, fp in finished_logs[:need]:
+            tail_text = read_file_tail(fp, tail_lines=eff_tail_lines)
+            is_stale = bool(last_dt is not None and mtime < last_dt.timestamp() - 300)
+            signals = detect_blocking_signals(tail_text)
+            mtime_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+            latest_task_logs.append({
+                "file": fn,
+                "size_bytes": size_bytes,
+                "mtime": mtime_str,
+                "is_finished": True,
+                "is_stale": is_stale,
+                "blocking_signals": signals,
+                "tail_preview": truncate_text(tail_text, 1200),
+            })
+
+    pending_interaction_signals = detect_pending_user_interaction(events)
+    for sig in pending_interaction_signals:
+        _add_signal(sig)
+
+    idle_candidates = [x for x in (idle_seconds, active_task_log_idle_seconds) if x is not None]
+    effective_idle_seconds: Optional[int] = min(idle_candidates) if idle_candidates else None
+
+    stall_sec = eff_stall_min * 60
+    idle_wakeup_warning = ""
     if run_state == "RUN_STATE_RUNNING":
-        if is_stalled_time or all_signals:
+        if all_signals:
+            diagnosis = "STALLED_OR_BLOCKED"
+        elif (
+            active_task_log_idle_seconds is not None
+            and active_task_log_idle_seconds < stall_sec
+            and idle_seconds is not None
+            and idle_seconds >= stall_sec
+        ):
+            diagnosis = "ACTIVE_BACKGROUND_TASK"
+        elif active_children_list and idle_seconds is not None and idle_seconds >= stall_sec:
+            diagnosis = "WAITING_SUBAGENT"
+        elif effective_idle_seconds is not None and effective_idle_seconds >= stall_sec:
             diagnosis = "STALLED_OR_BLOCKED"
         else:
             diagnosis = "ACTIVE_RUNNING"
     elif run_state == "RUN_STATE_CANCELLING":
         diagnosis = "CANCELLING"
     elif run_state == "RUN_STATE_IDLE":
-        diagnosis = "IDLE"
+        if detect_unconsumed_message_while_idle(events, run_state, max_step, sent_after_step):
+            diagnosis = "IDLE_NOT_AWAKENED"
+            _add_signal("IDLE主对话未被send_message自动唤醒（需用户主窗口轻推唤醒）")
+            idle_wakeup_warning = (
+                "检测到主对话处于 RUN_STATE_IDLE 且存在未被唤醒消费的派单/消息，"
+                "请立即请用户在主窗口轻推唤醒，勿继续空等。"
+            )
+        else:
+            diagnosis = "IDLE"
+            idle_wakeup_warning = (
+                "主对话当前处于 RUN_STATE_IDLE：Antigravity 中 send_message 可能无法自动唤醒 IDLE 主对话，"
+                "派单后请设 15~30s 短探测并用 watchdog --sent-after-step 核查。"
+            )
     else:
         diagnosis = "UNKNOWN"
 
@@ -1649,6 +1912,11 @@ def analyze_watchdog(
         "stall_threshold_minutes": eff_stall_min,
         "last_event_at": last_event_at,
         "idle_seconds": idle_seconds,
+        "effective_idle_seconds": effective_idle_seconds,
+        "active_task_log_idle_seconds": active_task_log_idle_seconds,
+        "active_children": active_children_list,
+        "pending_interaction_signals": pending_interaction_signals,
+        "idle_wakeup_warning": idle_wakeup_warning,
         "blocking_signals": all_signals,
         "latest_task_logs": latest_task_logs,
     }
@@ -1658,14 +1926,15 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
     ctx = resolve_context(args.main_id)
     main_id = ctx["main_conversation_id"]
     rpc_data = fetch_conversation_state(main_id)
+    child_info = fetch_child_conversations(main_id, ctx["side_conversation_id"])
     t_path = find_transcript_path(ctx["brain_root"], main_id)
     events, max_step = load_transcript(t_path)
     conv_dir = os.path.join(ctx["brain_root"], main_id) if main_id else ""
 
     conv = extract_conversation_obj(rpc_data)
-    ann = conv.get("annotations", {}) if isinstance(conv, dict) else {}
     state = conv.get("state", {}) if isinstance(conv, dict) else {}
     run_state = state.get("runState", "")
+    main_title = extract_conv_title(conv)
     side_traj = is_side_trajectory_error(rpc_data)
 
     wd = analyze_watchdog(
@@ -1674,6 +1943,8 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
         run_state,
         stall_minutes=args.stall_minutes,
         tail_lines=args.tail_lines,
+        active_children=child_info.get("active_children"),
+        sent_after_step=args.sent_after_step,
     )
 
     if args.json:
@@ -1682,7 +1953,7 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
             "main_conversation_id": main_id,
             "is_side_chat": bool(ctx["is_side_chat"] or side_traj),
             "main_run_state": run_state,
-            "main_title": ann.get("title", ""),
+            "main_title": main_title,
             "max_step": max_step,
             **wd,
         }
@@ -1690,6 +1961,8 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
             out["rpc_error"] = rpc_data["error"]
             if rpc_data.get("detail"):
                 out["rpc_error_detail"] = rpc_data["detail"]
+        if child_info.get("error"):
+            out["child_lookup_error"] = child_info["error"]
         if side_traj:
             out["hint"] = SIDE_QUESTION_HINT
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -1697,27 +1970,39 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
 
     run_label = run_state or rpc_data.get("error") or "UNKNOWN"
     print(f"MAIN={main_id} | RUN_STATE={run_label} | DIAGNOSIS={wd['diagnosis']} | MAX_STEP={max_step}")
-    if ann.get("title"):
-        print(f"TITLE={ann['title']}")
+    if main_title:
+        print(f"TITLE={main_title}")
     if side_traj:
         print(f"[HINT] {SIDE_QUESTION_HINT}")
+    if wd.get("idle_wakeup_warning"):
+        print(f"[WARN] {wd['idle_wakeup_warning']}")
     print()
 
     print("=== 主对话停滞 / 卡死诊断 (Watchdog) ===")
     idle_str = f"{wd['idle_seconds']}s" if wd["idle_seconds"] is not None else "未知"
+    eff_str = f"{wd['effective_idle_seconds']}s" if wd["effective_idle_seconds"] is not None else "未知"
     print(
-        f"- 最新事件时间: {wd['last_event_at'] or '无'} | 已静默时长: {idle_str} "
-        f"(停滞阈值: {wd['stall_threshold_minutes']} 分钟)"
+        f"- 最新事件时间: {wd['last_event_at'] or '无'} | transcript静默: {idle_str} | "
+        f"综合静默(含后台日志): {eff_str} (停滞阈值: {wd['stall_threshold_minutes']} 分钟)"
     )
+    if wd["active_task_log_idle_seconds"] is not None:
+        print(f"- 未完成后台任务日志最新刷新距今: {wd['active_task_log_idle_seconds']}s")
+    if wd["active_children"]:
+        sub_labels = [f"{c['id'][:8]}({c['title'] or c['run_state']})" for c in wd["active_children"]]
+        print(f"- 运行中子代理 ({len(wd['active_children'])}): {', '.join(sub_labels)}")
     sig_str = ", ".join(wd["blocking_signals"]) if wd["blocking_signals"] else "无"
     print(f"- 阻塞/人工介入信号: {sig_str}")
     print()
 
-    print("=== 最近非空后台任务日志 (latest <= 2) ===")
+    print("=== 最近后台任务日志 (未完成优先, latest <= 4) ===")
     if wd["latest_task_logs"]:
         for item in wd["latest_task_logs"]:
             item_sig = ", ".join(item["blocking_signals"]) if item["blocking_signals"] else "无"
-            print(f"- {item['file']} ({item['size_bytes']} bytes, mtime={item['mtime']}) | 命中信号: {item_sig}")
+            state_lbl = "已完成" if item["is_finished"] else "运行中/未闭合"
+            print(
+                f"- {item['file']} [{state_lbl}] ({item['size_bytes']} bytes, mtime={item['mtime']}) | "
+                f"命中信号: {item_sig}"
+            )
             if item["tail_preview"]:
                 for line in item["tail_preview"].splitlines():
                     print(f"    {line}")
@@ -1754,11 +2039,18 @@ def find_git_root(start_path: str) -> Optional[str]:
         cur = parent
 
 
-def extract_modified_files_from_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """从 transcript 中提取 edit_file / write_file 涉及的文件清单（去重保序）。"""
+def extract_modified_files_from_events(
+    events: List[Dict[str, Any]],
+    after_step: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """从 transcript 中提取 edit_file / write_file 涉及的文件清单（去重保序，支持 --after-step 过滤）。"""
     records: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     for obj in events:
+        if after_step is not None:
+            step_idx = obj.get("step_index")
+            if not isinstance(step_idx, int) or step_idx <= after_step:
+                continue
         if obj.get("type") != "PLANNER_RESPONSE":
             continue
         tcs = obj.get("tool_calls") or []
@@ -1815,7 +2107,7 @@ def extract_modified_files_from_events(events: List[Dict[str, Any]]) -> List[Dic
 
 
 def run_git_readonly(repo_root: str, git_args: List[str]) -> Tuple[int, str, str]:
-    """只读执行 git 命令，确保 UTF-8 解码与 10 秒超时保护。"""
+    """只读执行 git 命令，确保 UTF-8 解码与 10 秒超时保护（保留首行前导空格）。"""
     try:
         proc = subprocess.run(
             ["git", "-C", repo_root, *git_args],
@@ -1825,9 +2117,128 @@ def run_git_readonly(repo_root: str, git_args: List[str]) -> Tuple[int, str, str
             errors="replace",
             timeout=10,
         )
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        return proc.returncode, proc.stdout.rstrip("\r\n"), proc.stderr.strip()
     except Exception as exc:
         return 1, "", f"{type(exc).__name__}: {exc}"
+
+
+def parse_git_status_map(status_stdout: str) -> Dict[str, Tuple[str, str]]:
+    """解析 git status --short 输出为 {normcase_slash_path: (status_code, display_rel_path)}。"""
+    mapping: Dict[str, Tuple[str, str]] = {}
+    if not status_stdout:
+        return mapping
+    for raw_line in status_stdout.splitlines():
+        if len(raw_line) < 4:
+            continue
+        code = raw_line[:2]
+        path_part = raw_line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ")[-1].strip()
+        path_part = path_part.strip('"').replace("\\", "/").lstrip("./")
+        if path_part:
+            mapping[os.path.normcase(path_part)] = (code.strip() or code, path_part)
+    return mapping
+
+
+def to_repo_rel_norm(file_path: str, repo_root: str) -> Tuple[str, str]:
+    """将文件路径转换为相对于 repo_root 的标准化斜杠路径，返回 (normcase_key, display_rel)。"""
+    abs_repo = os.path.abspath(repo_root)
+    if os.path.isabs(file_path):
+        try:
+            rel = os.path.relpath(os.path.abspath(file_path), abs_repo)
+        except ValueError:
+            rel = file_path
+    else:
+        rel = file_path
+    rel_slash = rel.replace("\\", "/")
+    if rel_slash.startswith("./"):
+        rel_slash = rel_slash[2:]
+    return os.path.normcase(rel_slash), rel_slash
+
+
+def print_single_git_repo_diff(
+    repo_root: str,
+    repo_source: str,
+    touched_items: List[Dict[str, Any]],
+    stat_only: bool,
+    max_lines: int,
+) -> None:
+    """输出单个 Git 仓库的触碰对照、状态与统计/补丁。"""
+    print(f"GIT_REPO={repo_root} | DETECTED_FROM={repo_source}")
+    print()
+
+    rc_st, out_st, err_st = run_git_readonly(
+        repo_root, ["-c", "core.quotepath=false", "status", "--short", "-uall"]
+    )
+    status_map = parse_git_status_map(out_st) if rc_st == 0 else {}
+
+    touched_rel_keys = set()
+    print("=== MAIN CONVERSATION TOUCHED FILES IN REPO ===")
+    if touched_items:
+        for item in touched_items:
+            rel_key, rel_disp = to_repo_rel_norm(item["path"], repo_root)
+            touched_rel_keys.add(rel_key)
+            tools_label = ",".join(item["tools"])
+            st_info = status_map.get(rel_key)
+            if st_info:
+                st_code = st_info[0]
+                st_note = f"git={st_code} [Untracked新建]" if st_code == "??" else f"git={st_code}"
+            else:
+                st_note = "git=clean(已提交或未产生工作区差异)" if item["exists"] else "文件不存在/已删除"
+            print(f"- {rel_disp} | {tools_label} x{item['count']} | {st_note}")
+    else:
+        print("(主对话当前筛选范围内未直接通过 edit_file/write_file 触碰该仓库文件)")
+    print()
+
+    print("=== git status --short ===")
+    if rc_st == 0:
+        print(out_st or "(工作区干净)")
+        if touched_rel_keys and status_map:
+            unrelated = [k for k in status_map if k not in touched_rel_keys]
+            if unrelated:
+                print(
+                    f"[提示] 工作区另有 {len(unrelated)} 个非本次主对话日志直接编辑的变更路径，"
+                    "审计时请与主对话触碰清单隔离区分。"
+                )
+    else:
+        print(f"(git status 执行失败: {err_st})")
+    print()
+
+    rc_ds, out_ds, err_ds = run_git_readonly(repo_root, ["diff", "--stat"])
+    print("=== git diff --stat (未暂存) ===")
+    if rc_ds == 0:
+        print(out_ds or "(无未暂存变更)")
+    else:
+        print(f"(git diff --stat 执行失败: {err_ds})")
+    print()
+
+    rc_cs, out_cs, err_cs = run_git_readonly(repo_root, ["diff", "--cached", "--stat"])
+    print("=== git diff --cached --stat (已暂存) ===")
+    if rc_cs == 0:
+        print(out_cs or "(无已暂存变更)")
+    else:
+        print(f"(git diff --cached --stat 执行失败: {err_cs})")
+
+    if not stat_only:
+        rc_df, out_df, err_df = run_git_readonly(repo_root, ["diff"])
+        if rc_df == 0 and not out_df:
+            rc_df, out_df, err_df = run_git_readonly(repo_root, ["diff", "--cached"])
+            diff_title = f"=== git diff --cached (最多 {max_lines} 行) ==="
+        else:
+            diff_title = f"=== git diff (最多 {max_lines} 行) ==="
+        print()
+        print(diff_title)
+        if rc_df == 0:
+            if out_df:
+                lines = out_df.splitlines()
+                for ln in lines[:max_lines]:
+                    print(ln)
+                if len(lines) > max_lines:
+                    print(f"... [truncated {len(lines) - max_lines} more lines]")
+            else:
+                print("(无 diff 文本)")
+        else:
+            print(f"(git diff 执行失败: {err_df})")
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
@@ -1838,90 +2249,114 @@ def cmd_diff(args: argparse.Namespace) -> int:
     events, max_step = load_transcript(t_path)
     side_traj = is_side_trajectory_error(rpc_data)
 
-    modified_files = extract_modified_files_from_events(events)
-
-    git_root: Optional[str] = None
-    repo_source = ""
-    if args.repo:
-        git_root = find_git_root(args.repo)
-        if git_root:
-            repo_source = f"--repo ({args.repo})"
-    else:
-        for item in reversed(modified_files):
-            found = find_git_root(item["path"])
-            if found:
-                git_root = found
-                repo_source = f"touched_file ({item['path']})"
-                break
-        if not git_root:
-            found_cwd = find_git_root(os.getcwd())
-            if found_cwd:
-                git_root = found_cwd
-                repo_source = f"cwd ({os.getcwd()})"
+    modified_files = extract_modified_files_from_events(events, after_step=args.after_step)
+    max_lines = args.max_lines if args.max_lines > 0 else 120
 
     print(f"MAIN={main_id} | MAX_STEP={max_step}")
+    if args.after_step is not None:
+        print(f"AFTER_STEP={args.after_step}")
     if side_traj:
         print(f"[HINT] {SIDE_QUESTION_HINT}")
 
-    if git_root:
-        print(f"GIT_REPO={git_root} | DETECTED_FROM={repo_source}")
-        print()
-
-        rc_st, out_st, err_st = run_git_readonly(git_root, ["status", "--short"])
-        print("=== git status --short ===")
-        if rc_st == 0:
-            print(out_st or "(工作区干净)")
-        else:
-            print(f"(git status 执行失败: {err_st})")
-        print()
-
-        rc_ds, out_ds, err_ds = run_git_readonly(git_root, ["diff", "--stat"])
-        print("=== git diff --stat (未暂存) ===")
-        if rc_ds == 0:
-            print(out_ds or "(无未暂存变更)")
-        else:
-            print(f"(git diff --stat 执行失败: {err_ds})")
-        print()
-
-        rc_cs, out_cs, err_cs = run_git_readonly(git_root, ["diff", "--cached", "--stat"])
-        print("=== git diff --cached --stat (已暂存) ===")
-        if rc_cs == 0:
-            print(out_cs or "(无已暂存变更)")
-        else:
-            print(f"(git diff --cached --stat 执行失败: {err_cs})")
-
-        if not args.stat_only:
-            max_lines = args.max_lines if args.max_lines > 0 else 120
-            rc_df, out_df, err_df = run_git_readonly(git_root, ["diff"])
-            if rc_df == 0 and not out_df:
-                rc_df, out_df, err_df = run_git_readonly(git_root, ["diff", "--cached"])
-                diff_title = f"=== git diff --cached (最多 {max_lines} 行) ==="
-            else:
-                diff_title = f"=== git diff (最多 {max_lines} 行) ==="
+    if args.repo:
+        git_root = find_git_root(args.repo)
+        if not git_root:
+            print(f"GIT_REPO=未检测到（指定目录 {args.repo} 不在 Git 仓库中或不存在）")
             print()
-            print(diff_title)
-            if rc_df == 0:
-                if out_df:
-                    lines = out_df.splitlines()
-                    for ln in lines[:max_lines]:
-                        print(ln)
-                    if len(lines) > max_lines:
-                        print(f"... [truncated {len(lines) - max_lines} more lines]")
-                else:
-                    print("(无 diff 文本)")
+            print("=== 非 Git 目录文件变更清单 ===")
+            if modified_files:
+                for item in modified_files:
+                    tools_label = ",".join(item["tools"])
+                    if item["exists"]:
+                        print(
+                            f"- {item['path']} | 存在 | {item['size_bytes']} bytes | "
+                            f"mtime={item['mtime']} | {tools_label} x{item['count']}"
+                        )
+                    else:
+                        print(f"- {item['path']} | 不存在/已删除 | {tools_label} x{item['count']}")
             else:
-                print(f"(git diff 执行失败: {err_df})")
+                print("(主对话日志中无 edit_file / write_file 文件变更记录)")
+            return 0
+
+        abs_repo_norm = os.path.normcase(os.path.abspath(git_root))
+        repo_touched = [
+            item
+            for item in modified_files
+            if (find_git_root(item["path"]) and os.path.normcase(os.path.abspath(find_git_root(item["path"]) or "")) == abs_repo_norm)
+        ]
+        print_single_git_repo_diff(
+            git_root,
+            f"--repo ({args.repo})",
+            repo_touched,
+            stat_only=args.stat_only,
+            max_lines=max_lines,
+        )
         return 0
 
-    # 非 Git 目录优雅降级
-    if args.repo:
-        print(f"GIT_REPO=未检测到（指定目录 {args.repo} 不在 Git 仓库中或不存在）")
-    else:
-        print("GIT_REPO=未检测到（自动探测改动文件及当前目录均不在 Git 仓库中）")
+    # 自动按多 Git 仓库分组，并将不在任何 Git 仓库中的文件单独保留
+    repo_order: List[str] = []
+    repo_roots: Dict[str, str] = {}
+    repo_sources: Dict[str, str] = {}
+    repo_touched_map: Dict[str, List[Dict[str, Any]]] = {}
+    non_git_files: List[Dict[str, Any]] = []
+
+    for item in modified_files:
+        found = find_git_root(item["path"])
+        if found:
+            rk = os.path.normcase(os.path.abspath(found))
+            if rk not in repo_roots:
+                repo_order.append(rk)
+                repo_roots[rk] = found
+                repo_sources[rk] = f"touched_file ({item['path']})"
+                repo_touched_map[rk] = []
+            repo_touched_map[rk].append(item)
+        else:
+            non_git_files.append(item)
+
+    if not repo_order and not non_git_files:
+        found_cwd = find_git_root(os.getcwd())
+        if found_cwd:
+            rk = os.path.normcase(os.path.abspath(found_cwd))
+            repo_order.append(rk)
+            repo_roots[rk] = found_cwd
+            repo_sources[rk] = f"cwd ({os.getcwd()})"
+            repo_touched_map[rk] = []
+
+    if repo_order:
+        if len(repo_order) > 1:
+            print(f"DETECTED_GIT_REPOS={len(repo_order)}")
+        for idx, rk in enumerate(repo_order, 1):
+            if len(repo_order) > 1:
+                print()
+                print(f"================ [Repo {idx}/{len(repo_order)}] ================")
+            print_single_git_repo_diff(
+                repo_roots[rk],
+                repo_sources[rk],
+                repo_touched_map[rk],
+                stat_only=args.stat_only,
+                max_lines=max_lines,
+            )
+
+        if non_git_files:
+            print()
+            print("=== 非 Git 仓库触碰文件清单 ===")
+            for item in non_git_files:
+                tools_label = ",".join(item["tools"])
+                if item["exists"]:
+                    print(
+                        f"- {item['path']} | 存在 | {item['size_bytes']} bytes | "
+                        f"mtime={item['mtime']} | {tools_label} x{item['count']}"
+                    )
+                else:
+                    print(f"- {item['path']} | 不存在/已删除 | {tools_label} x{item['count']}")
+        return 0
+
+    # 全部触碰文件与当前目录均非 Git 仓库时的优雅降级
+    print("GIT_REPO=未检测到（自动探测改动文件及当前目录均不在 Git 仓库中）")
     print()
     print("=== 非 Git 目录文件变更清单 ===")
-    if modified_files:
-        for item in modified_files:
+    if non_git_files:
+        for item in non_git_files:
             tools_label = ",".join(item["tools"])
             if item["exists"]:
                 print(
@@ -1973,12 +2408,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     wiki_hits = 0
     scanned_conversations = 0
 
+    max_convs = args.max_conversations if isinstance(args.max_conversations, int) and args.max_conversations >= 0 else 100
+
     if os.path.isdir(brain_root):
         try:
             conv_ids = os.listdir(brain_root)
         except OSError:
             conv_ids = []
 
+        candidates: List[Tuple[float, str, str]] = []
         for conv_id in conv_ids:
             conv_dir = os.path.join(brain_root, conv_id)
             if not os.path.isdir(conv_dir):
@@ -1986,6 +2424,18 @@ def cmd_init(args: argparse.Namespace) -> int:
             t_path = find_transcript_path(brain_root, conv_id)
             if not t_path:
                 continue
+            try:
+                mtime = os.path.getmtime(t_path)
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, conv_id, t_path))
+
+        # 按最近修改时间倒序，优先校准最近活跃主对话，防止超大规模历史扫描超时
+        candidates.sort(key=lambda x: x[0], reverse=True)
+
+        for _, conv_id, t_path in candidates:
+            if max_convs > 0 and scanned_conversations >= max_convs:
+                break
 
             # 仅通过首条有效事件的 step_index 判断：主对话首条均为 0，侧边 /btw 分叉均 > 0
             first_step: Optional[int] = None
@@ -2163,7 +2613,8 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     print("=== side-leader 本地历史预设校准完成 ===")
     print(f"- 预设文件: {profile_path}")
-    print(f"- 已扫描本地历史对话数: {scanned_conversations}")
+    limit_note = f" (上限 {max_convs})" if max_convs > 0 else " (不限上限)"
+    print(f"- 已扫描本地历史对话数: {scanned_conversations}{limit_note}")
     print(f"- 推荐 handoff 模型档位: {preferred_tier} (主力模型: {primary_model or '未检测到'})")
     print(f"- 单文件正常编辑 P90 基线: {normal_churn_p90}")
     print(f"- 识别常用外部活状态工具: {', '.join(sorted_stateful) if sorted_stateful else '无'}")
@@ -2187,6 +2638,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="扫描本地历史对话，一键生成匿名校准预设配置文件")
     p_init.add_argument("--force", action="store_true", help="强制重新扫描并覆盖已有预设")
+    p_init.add_argument("--max-conversations", type=int, default=100, help="按最近修改倒序最多扫描主对话数（默认 100，0 表示不限）")
     p_init.add_argument("--json", action="store_true", help="以完整 JSON 格式输出")
     p_init.set_defaults(func=cmd_init)
 
@@ -2234,6 +2686,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff = sub.add_parser("diff", help="只读审计主对话工作区 Git 变更或非 Git 文件变更清单")
     p_diff.add_argument("--main-id", default=None, help="可选：显式指定主对话 ID")
     p_diff.add_argument("--repo", default=None, help="可选：显式指定仓库或工作目录")
+    p_diff.add_argument("--after-step", type=int, default=None, help="仅审计 step_index 大于此值的修改文件")
     p_diff.add_argument("--stat-only", action="store_true", help="仅查看汇总统计，不输出 patch 片段")
     p_diff.add_argument("--max-lines", type=int, default=120, help="patch 预览最大输出行数（默认 120）")
     p_diff.set_defaults(func=cmd_diff)
@@ -2242,6 +2695,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wd.add_argument("--main-id", default=None, help="可选：显式指定主对话 ID")
     p_wd.add_argument("--stall-minutes", type=int, default=5, help="停滞判定阈值分钟数（默认 5）")
     p_wd.add_argument("--tail-lines", type=int, default=20, help="扫描后台任务日志末尾行数（默认 20）")
+    p_wd.add_argument("--sent-after-step", type=int, default=None, help="可选：派单前基线步数，用于快速识别 IDLE 主对话未唤醒")
     p_wd.add_argument("--json", action="store_true", help="以完整 JSON 格式输出")
     p_wd.set_defaults(func=cmd_watchdog)
 

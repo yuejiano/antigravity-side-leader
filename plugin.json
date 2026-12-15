@@ -1,8 +1,8 @@
 {
   "name": "side-leader",
   "displayName": "侧边监工 (Side Leader)",
-  "version": "2.0.4",
-  "description": "在侧边提问（/btw）中以管理者/监工/Leader身份运作：采用渐进式披露瘦身架构，支持 brief 一镜到底透视、init 本地历史模型阈值校准、diff 变更审计、watchdog 停滞阻塞诊断、持久红线账本、上下文健康评估与授权 handoff 开局护航，以及收口避坑记忆提炼，严禁越权抢活干。",
+  "version": "2.1.0",
+  "description": "在侧边提问（/btw）中以管理者/监工/Leader身份运作：支持双车道分流（只读巡检不打扰 vs 托管监工闭环）、brief 一镜到底、init 本地模型校准、多仓库 diff 审计、watchdog 精准诊断（含后台日志活跃/子代理等待/ask_question/IDLE 未唤醒快检）、持久红线账本、上下文健康评估与授权 handoff 开局护航，严禁越权抢活干。",
   "suggestedPrompts": [
     "运行 brief 看看主对话现在的进度、健康度和最新输出，帮我验收一下有没有漏项",
     "用 diff 和 watchdog 审计主对话改了哪些文件、有没有卡死或等待人工介入",

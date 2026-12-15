@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""side-leader inspect_main.py 纯标准库回归单元测试套件。"""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from argparse import Namespace
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.join(PLUGIN_ROOT, "skills", "side-leader", "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import inspect_main as im  # noqa: E402
+
+
+def write_jsonl(path: str, items: list) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        for obj in items:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def run_git(repo_dir: str, *args: str) -> None:
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    _ = proc
+
+
+class TestNoiseAndPoisoningFilters(unittest.TestCase):
+    """P0-2：验证去噪与污染评分防误报、防双倍计分。"""
+
+    def test_high_signal_generic_ignores_normal_verify_and_false_flags(self) -> None:
+        self.assertFalse(im.is_high_signal_generic("Created At: x\n验证通过，所有用例绿灯"))
+        self.assertFalse(im.is_high_signal_generic('{"blocked": false, "status": "ok"}'))
+        self.assertFalse(im.is_high_signal_generic("巡检结果：未触发风控，无验证码，无需登录"))
+        self.assertFalse(im.is_high_signal_generic("Command exited with code 0\n验证完成"))
+
+        self.assertTrue(im.is_high_signal_generic("接口校验出现验证失败"))
+        self.assertTrue(im.is_high_signal_generic("Command exited with code 1\nboom"))
+        self.assertTrue(
+            im.is_high_signal_generic("Command exited with code 0\nTraceback (most recent call last):\nValueError: bad")
+        )
+
+    def test_generic_error_signal_cleans_false_and_negations(self) -> None:
+        self.assertFalse(im.is_generic_error_signal({"type": "GENERIC", "content": '{"blocked": false, "ok": true}'}))
+        self.assertFalse(im.is_generic_error_signal({"type": "GENERIC", "content": "blockedAny=false\n未触发风控"}))
+        self.assertFalse(im.is_generic_error_signal({"type": "GENERIC", "content": "Showing lines 1-10\nerror_count = 0"}))
+
+        self.assertTrue(im.is_generic_error_signal({"type": "GENERIC", "content": '{"blocked": true}'}))
+        self.assertTrue(im.is_generic_error_signal({"type": "GENERIC", "content": "Error: connection reset"}))
+        self.assertTrue(im.is_generic_error_signal({"type": "GENERIC", "content": "Command exited with code 2\nfail"}))
+
+    def test_context_health_no_double_counting_for_nonzero_exit(self) -> None:
+        events = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "step_index": 0,
+                "model": "gemini-4-neon-high",
+                "input_tokens": 10000,
+                "cache_read_tokens": 5000,
+                "tool_calls": [],
+            },
+            {
+                "type": "GENERIC",
+                "step_index": 1,
+                "content": "Command exited with code 1\nAssertionError",
+            },
+            {
+                "type": "GENERIC",
+                "step_index": 2,
+                "content": '{"blocked": false, "msg": "未触发风控"}',
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            health = im.analyze_context_health(events, tmp)
+        self.assertEqual(health["nonzero_exit_count_recent"], 1)
+        self.assertEqual(health["high_signal_error_count_recent"], 0)
+        self.assertEqual(health["error_message_count_recent"], 0)
+        self.assertEqual(health["poisoning_risk"], "LOW")
+
+
+class TestWatchdogPrecision(unittest.TestCase):
+    """P0-1 + IDLE 未被唤醒检测。"""
+
+    def test_active_background_task_not_misdiagnosed_as_stalled(self) -> None:
+        now = datetime(2026, 12, 15, 4, 0, 0, tzinfo=timezone.utc)
+        eight_min_ago = (now - timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        events = [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": eight_min_ago, "tool_calls": []}
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_dir = os.path.join(tmp, ".system_generated", "tasks")
+            os.makedirs(tasks_dir, exist_ok=True)
+            log_path = os.path.join(tasks_dir, "task-101.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("compiling module 88%...\n")
+            log_mtime = now.timestamp() - 10
+            os.utime(log_path, (log_mtime, log_mtime))
+
+            wd = im.analyze_watchdog(
+                events,
+                tmp,
+                "RUN_STATE_RUNNING",
+                stall_minutes=5,
+                now_ts=now.timestamp(),
+            )
+        self.assertEqual(wd["diagnosis"], "ACTIVE_BACKGROUND_TASK")
+        self.assertEqual(wd["idle_seconds"], 480)
+        self.assertEqual(wd["active_task_log_idle_seconds"], 10)
+        self.assertEqual(wd["effective_idle_seconds"], 10)
+
+    def test_unfinished_stale_task_preserves_blocking_signal(self) -> None:
+        now = datetime(2026, 12, 15, 4, 0, 0, tzinfo=timezone.utc)
+        last_ev = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        events = [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": last_ev, "tool_calls": []}
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_dir = os.path.join(tmp, ".system_generated", "tasks")
+            os.makedirs(tasks_dir, exist_ok=True)
+            log_path = os.path.join(tasks_dir, "task-202.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("请扫码登录或输入验证码以继续\n")
+            # 比 last_dt 早 400s，触发 is_stale=True，但任务未完成不得吞掉阻塞信号
+            stale_mtime = (now - timedelta(minutes=1, seconds=400)).timestamp()
+            os.utime(log_path, (stale_mtime, stale_mtime))
+
+            wd = im.analyze_watchdog(
+                events,
+                tmp,
+                "RUN_STATE_RUNNING",
+                stall_minutes=5,
+                now_ts=now.timestamp(),
+            )
+            self.assertEqual(wd["diagnosis"], "STALLED_OR_BLOCKED")
+            self.assertIn("验证码/captcha", wd["blocking_signals"])
+            self.assertTrue(wd["latest_task_logs"][0]["is_stale"])
+
+            # 若任务已明确完成，则不再作为当前阻塞告警
+            events_finished = events + [
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "step_index": 2,
+                    "created_at": last_ev,
+                    "content": 'Task id "abc/task-202" finished with status completed',
+                }
+            ]
+            wd_done = im.analyze_watchdog(
+                events_finished,
+                tmp,
+                "RUN_STATE_RUNNING",
+                stall_minutes=5,
+                now_ts=now.timestamp(),
+            )
+            self.assertEqual(wd_done["diagnosis"], "ACTIVE_RUNNING")
+            self.assertEqual(wd_done["blocking_signals"], [])
+
+    def test_pending_ask_question_and_request_feedback_detected_immediately(self) -> None:
+        now = datetime(2026, 12, 15, 4, 0, 0, tzinfo=timezone.utc)
+        just_now = (now - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        events_ask = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "step_index": 5,
+                "created_at": just_now,
+                "tool_calls": [
+                    {"name": "update_focus", "args": {"focus": "confirm"}},
+                    {"name": "ask_question", "args": {"questions": []}},
+                ],
+            },
+            {"type": "GENERIC", "step_index": 6, "created_at": just_now, "content": "OK"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            wd_ask = im.analyze_watchdog(events_ask, tmp, "RUN_STATE_RUNNING", now_ts=now.timestamp())
+        self.assertEqual(wd_ask["diagnosis"], "STALLED_OR_BLOCKED")
+        self.assertIn("等待用户回答 ask_question", wd_ask["blocking_signals"])
+
+        events_fb = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "step_index": 7,
+                "created_at": just_now,
+                "tool_calls": [
+                    {
+                        "name": "write_file",
+                        "args": {"Path": "/tmp/plan.md", "ArtifactMetadata": {"RequestFeedback": True}},
+                    }
+                ],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            wd_fb = im.analyze_watchdog(events_fb, tmp, "RUN_STATE_RUNNING", now_ts=now.timestamp())
+        self.assertEqual(wd_fb["diagnosis"], "STALLED_OR_BLOCKED")
+        self.assertIn("等待用户审阅计划/产物 (RequestFeedback)", wd_fb["blocking_signals"])
+
+    def test_waiting_subagent_diagnosis(self) -> None:
+        now = datetime(2026, 12, 15, 4, 0, 0, tzinfo=timezone.utc)
+        eight_min_ago = (now - timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        events = [{"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": eight_min_ago, "tool_calls": []}]
+        active_children = [{"id": "sub-12345678", "title": "Researcher", "run_state": "RUN_STATE_RUNNING"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = im.analyze_watchdog(
+                events,
+                tmp,
+                "RUN_STATE_RUNNING",
+                stall_minutes=5,
+                active_children=active_children,
+                now_ts=now.timestamp(),
+            )
+        self.assertEqual(wd["diagnosis"], "WAITING_SUBAGENT")
+        self.assertEqual(len(wd["active_children"]), 1)
+
+    def test_idle_not_awakened_detection(self) -> None:
+        events_normal = [
+            {"type": "USER_INPUT", "step_index": 0, "content": "hi"},
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "content": "done"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            wd_normal = im.analyze_watchdog(events_normal, tmp, "RUN_STATE_IDLE")
+            self.assertEqual(wd_normal["diagnosis"], "IDLE")
+            self.assertTrue(wd_normal["idle_wakeup_warning"])
+
+            # 情况 A：sent_after_step 未推进
+            wd_unmoved = im.analyze_watchdog(events_normal, tmp, "RUN_STATE_IDLE", sent_after_step=1)
+            self.assertEqual(wd_unmoved["diagnosis"], "IDLE_NOT_AWAKENED")
+            self.assertTrue(any("未被send_message自动唤醒" in s for s in wd_unmoved["blocking_signals"]))
+
+            # 情况 B：末尾 PLANNER_RESPONSE 之后存在未消费的 [Message]
+            events_unconsumed = events_normal + [
+                {"type": "SYSTEM_MESSAGE", "step_index": 2, "content": "[Message] sender=side-1 content=please fix"}
+            ]
+            wd_unconsumed = im.analyze_watchdog(events_unconsumed, tmp, "RUN_STATE_IDLE")
+            self.assertEqual(wd_unconsumed["diagnosis"], "IDLE_NOT_AWAKENED")
+
+
+class TestHandoffDiffInitAndStatus(unittest.TestCase):
+    """P0/P1-3：handoff 标题与模型继承、diff 多仓库与 --after-step、init 上限、status/brief 联动。"""
+
+    def test_handoff_dry_run_title_fallback_and_model_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_data = os.path.join(tmp, "appdata")
+            main_id = "11111111-1111-1111-1111-111111111111"
+            t_path = os.path.join(app_data, "brain", main_id, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(
+                t_path,
+                [
+                    {"type": "USER_INPUT", "step_index": 0, "content": "task"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-4-neon-high", "content": "ok"},
+                ],
+            )
+            profile_path = im.get_profile_path(app_data)
+            with open(profile_path, "w", encoding="utf-8") as fh:
+                json.dump({"preferred_handoff_model": "flash"}, fh)
+
+            mock_rpc = {
+                "conversation": {
+                    "id": main_id,
+                    "metadata": {"projectId": "proj-1", "environmentId": "env-1"},
+                    "annotations": {"title": ""},
+                    "state": {"summary": "自动生成的摘要标题\n第二行", "runState": "RUN_STATE_IDLE"},
+                }
+            }
+
+            def _run_handoff(model_arg):
+                args = Namespace(
+                    main_id=main_id,
+                    title=None,
+                    model=model_arg,
+                    tags=None,
+                    prompt=None,
+                    prompt_file=None,
+                    empty=True,
+                    dry_run=True,
+                )
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                     mock.patch.object(im, "fetch_conversation_state", return_value=mock_rpc), \
+                     contextlib.redirect_stdout(buf):
+                    rc = im.cmd_handoff(args)
+                self.assertEqual(rc, 0)
+                return json.loads(buf.getvalue())
+
+            # 1) 继承主对话 latest_model 优先于 profile，且标题兜底 state.summary
+            out_inherited = _run_handoff(None)
+            self.assertEqual(out_inherited["payload"]["model"], "gemini-4-neon-high")
+            self.assertEqual(out_inherited["model_source"], "main_conversation.latest_model")
+            self.assertEqual(out_inherited["payload"]["title"], "[续] 自动生成的摘要标题 第二行")
+
+            # 2) 显式 --model 优先于一切
+            out_arg = _run_handoff("flash_lite")
+            self.assertEqual(out_arg["payload"]["model"], "flash_lite")
+            self.assertEqual(out_arg["model_source"], "arg")
+
+            # 3) 主对话无 model 时回退到 profile.preferred_handoff_model
+            write_jsonl(t_path, [{"type": "USER_INPUT", "step_index": 0, "content": "task"}])
+            out_prof = _run_handoff(None)
+            self.assertEqual(out_prof["payload"]["model"], "flash")
+            self.assertEqual(out_prof["model_source"], "profile.preferred_handoff_model")
+
+    def test_diff_multi_repo_after_step_and_dirty_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_data = os.path.join(tmp, "appdata")
+            main_id = "22222222-2222-2222-2222-222222222222"
+            repo_a = os.path.join(tmp, "repo_a")
+            repo_b = os.path.join(tmp, "repo_b")
+            outside_file = os.path.join(tmp, "outside.txt")
+            for repo, fname in ((repo_a, "a.py"), (repo_b, "b.py")):
+                os.makedirs(repo, exist_ok=True)
+                run_git(repo, "init")
+                run_git(repo, "config", "user.email", "test@example.com")
+                run_git(repo, "config", "user.name", "Tester")
+                with open(os.path.join(repo, fname), "w", encoding="utf-8") as fh:
+                    fh.write("v1\n")
+                run_git(repo, "add", ".")
+                run_git(repo, "commit", "-m", "init")
+
+            # 主对话分别在 step 1 和 step 5 修改两个仓库及非 Git 文件
+            a_file = os.path.join(repo_a, "a.py")
+            new_a_file = os.path.join(repo_a, "sub", "new_a.py")
+            dirty_unrelated = os.path.join(repo_a, "dirty_unrelated.txt")
+            b_file = os.path.join(repo_b, "b.py")
+            os.makedirs(os.path.dirname(new_a_file), exist_ok=True)
+            with open(a_file, "w", encoding="utf-8") as fh:
+                fh.write("v2\n")
+            with open(new_a_file, "w", encoding="utf-8") as fh:
+                fh.write("print('new')\n")
+            with open(dirty_unrelated, "w", encoding="utf-8") as fh:
+                fh.write("pre-existing dirty file\n")
+            with open(b_file, "w", encoding="utf-8") as fh:
+                fh.write("v2\n")
+            with open(outside_file, "w", encoding="utf-8") as fh:
+                fh.write("outside\n")
+
+            t_path = os.path.join(app_data, "brain", main_id, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(
+                t_path,
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 1,
+                        "tool_calls": [
+                            {"name": "edit_file", "args": {"Path": a_file}},
+                            {"name": "write_file", "args": {"Path": new_a_file}},
+                        ],
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 5,
+                        "tool_calls": [
+                            {"name": "edit_file", "args": {"Path": b_file}},
+                            {"name": "write_file", "args": {"Path": outside_file}},
+                        ],
+                    },
+                ],
+            )
+
+            # 全量 diff：命中 2 个 Git 仓库 + 1 个非 Git 文件 + Untracked 标注 + 脏工作区提示
+            args_all = Namespace(main_id=main_id, repo=None, after_step=None, stat_only=True, max_lines=50)
+            buf_all = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value={}), \
+                 contextlib.redirect_stdout(buf_all):
+                rc = im.cmd_diff(args_all)
+            self.assertEqual(rc, 0)
+            out_all = buf_all.getvalue()
+            self.assertIn("DETECTED_GIT_REPOS=2", out_all)
+            self.assertIn("a.py | edit_file x1 | git=M", out_all)
+            self.assertIn("sub/new_a.py | write_file x1 | git=?? [Untracked新建]", out_all)
+            self.assertIn("工作区另有 1 个非本次主对话日志直接编辑的变更路径", out_all)
+            self.assertIn("非 Git 仓库触碰文件清单", out_all)
+            self.assertIn("outside.txt", out_all)
+
+            # --after-step 3：仅保留 repo_b 与 outside.txt
+            args_after = Namespace(main_id=main_id, repo=None, after_step=3, stat_only=True, max_lines=50)
+            buf_after = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value={}), \
+                 contextlib.redirect_stdout(buf_after):
+                rc2 = im.cmd_diff(args_after)
+            self.assertEqual(rc2, 0)
+            out_after = buf_after.getvalue()
+            self.assertNotIn("DETECTED_GIT_REPOS=2", out_after)
+            self.assertIn("b.py", out_after)
+            self.assertNotIn("new_a.py", out_after)
+
+    def test_init_max_conversations_skips_side_and_caps_by_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_data = os.path.join(tmp, "appdata")
+            brain_root = os.path.join(app_data, "brain")
+            base_ts = 1_700_000_000.0
+
+            # 创建 5 个主对话（step_index=0）与 2 个侧边对话（step_index=10）
+            for i in range(5):
+                cid = f"main-{i}"
+                tp = os.path.join(brain_root, cid, ".system_generated", "logs", "transcript_full.jsonl")
+                write_jsonl(
+                    tp,
+                    [
+                        {"type": "USER_INPUT", "step_index": 0, "content": "中文测试"},
+                        {"type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-4-neon-high", "input_tokens": 1000},
+                    ],
+                )
+                os.utime(tp, (base_ts + i * 100, base_ts + i * 100))
+
+            for j in range(2):
+                sid = f"side-{j}"
+                tp = os.path.join(brain_root, sid, ".system_generated", "logs", "transcript_full.jsonl")
+                write_jsonl(
+                    tp,
+                    [
+                        {"type": "USER_INPUT", "step_index": 10, "content": "side question"},
+                        {"type": "PLANNER_RESPONSE", "step_index": 11, "model": "flash", "input_tokens": 500},
+                    ],
+                )
+                os.utime(tp, (base_ts + 9999 + j, base_ts + 9999 + j))
+
+            args = Namespace(force=True, max_conversations=2, json=True)
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 contextlib.redirect_stdout(buf):
+                rc = im.cmd_init(args)
+            self.assertEqual(rc, 0)
+            res = json.loads(buf.getvalue())
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["profile"]["scanned_conversations"], 2)
+            self.assertEqual(res["profile"]["detected_primary_model"], "gemini-4-neon-high")
+
+    def test_status_and_brief_idle_warning_and_summary_title(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_data = os.path.join(tmp, "appdata")
+            main_id = "33333333-3333-3333-3333-333333333333"
+            t_path = os.path.join(app_data, "brain", main_id, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(
+                t_path,
+                [
+                    {"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-15T03:00:00Z", "content": "go"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 1,
+                        "created_at": "2026-12-15T03:01:00Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 2000,
+                        "content": "finished",
+                    },
+                ],
+            )
+            mock_rpc = {
+                "conversation": {
+                    "id": main_id,
+                    "annotations": {"title": ""},
+                    "state": {"summary": "兜底摘要标题", "runState": "RUN_STATE_IDLE"},
+                }
+            }
+            ctx = im.resolve_context(main_id)
+            events, max_step = im.load_transcript(t_path)
+            payload = im.build_status_payload(
+                ctx,
+                mock_rpc,
+                t_path,
+                events,
+                max_step,
+                conv_dir=os.path.dirname(os.path.dirname(os.path.dirname(t_path))),
+            )
+            self.assertEqual(payload["main_title"], "兜底摘要标题")
+            self.assertFalse(payload["dispatch_readiness"]["accepts_live_message"])
+            self.assertIn("RUN_STATE_IDLE", payload["dispatch_readiness"]["warning"])
+
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_rpc), \
+                 mock.patch.object(im, "fetch_child_conversations", return_value={"children": [], "active_children": []}), \
+                 contextlib.redirect_stdout(buf):
+                rc = im.cmd_brief(Namespace(main_id=main_id, after_step=None, last=10, reply_limit=500, full_reply=False))
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("TITLE=兜底摘要标题", out)
+            self.assertIn("[WARN]", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

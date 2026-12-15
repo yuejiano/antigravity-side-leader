@@ -51,12 +51,12 @@ python3 -B "$HOME/.gemini/config/plugins/side-leader/skills/side-leader/scripts/
 
 ## 核心特性
 
-- **渐进式披露与超低上下文消耗**：`rules/AGENTS.md`（≤12 行）常驻极简；`SKILL.md` 仅保留核心 SOP 与指令集；大段模板与决策矩阵抽离至 `references/templates.md` 按需加载。
-- **一镜到底 `brief` 命令**：单次调用紧凑汇总 `MAIN/RUN_STATE/MAX_STEP`、`watchdog`、`context_health`、近期涉及文件（最多 10 个）、去噪高信号事件与最新助手回复预览。
-- **本地历史首次校准 `init`**：纯本地只读扫描历史日志，将匿名聚合统计（按模型校准自动压缩阈值中位数、推荐 `handoff` 模型档位、常用外部活状态工具、正常编辑频次基线、工作流语言/Git/Wiki 特征）写入 `<app_data_dir>/side-leader-profile.json`，绝不污染插件源码或泄露对话隐私。
-- **变更审计（`diff`）与停滞诊断（`watchdog`）**：`diff` 自动探测 Git 仓库输出只读变更统计与补丁（非 Git 目录优雅降级为文件清单）；`watchdog` 监测静默时长与后台任务日志尾部，精准识别人工介入阻塞信号并严格排除布尔 `false` 误报与中文否定短语误报。
-- **上下文健康评估、换窗代建与开局护航**：结合模型阈值与污染风险判断继续自动压缩或建议开新对话；经用户授权后通过 `handoff` 一键代建新会话并投递交接单，支持 60 秒开局护航（Escort Mode）。
-- **持久红线账本与收口避坑记忆**：按主对话在侧边产物目录隔离维护 `constraints-<main_id前8位>.md`；大任务收口时条件式提炼避坑记忆，并先征询是否由主对话沉淀落盘。
+- **双车道分流与渐进式披露**：`rules/AGENTS.md`（≤12 行）常驻极简；`SKILL.md` 明确区分**轻量只读巡检车道**（只看现场答复，严禁打扰主对话）与**托管纠偏监工车道**（Step 1→5 闭环，正常运行中不盲目插话）；大段模板与决策矩阵抽离至 `references/templates.md` 按需加载。
+- **一镜到底 `brief` 命令**：单次调用紧凑汇总 `MAIN/RUN_STATE/MAX_STEP`、`watchdog`、`context_health`、近期涉及文件（最多 10 个）、去噪高信号事件与最新助手回复预览（`annotations.title` 为空时自动兜底 `state.summary`）。
+- **本地历史首次校准 `init`**：纯本地只读扫描历史日志（支持 `--max-conversations` 默认按最近修改扫前 100 个主对话，`0` 不限），将匿名聚合统计（按模型校准自动压缩阈值中位数、推荐 `handoff` 模型档位、常用外部活状态工具、正常编辑频次基线、工作流语言/Git/Wiki 特征）写入 `<app_data_dir>/side-leader-profile.json`，绝不污染插件源码或泄露对话隐私。
+- **多仓库变更审计（`diff`）与精准看门狗（`watchdog`）**：`diff` 支持多 Git 仓库聚合、`--after-step` 过滤、主对话触碰清单与脏工作区隔离（含 Untracked 新建文件标注，非 Git 目录优雅降级）；`watchdog` 综合后台未完成任务日志活跃度（`ACTIVE_BACKGROUND_TASK`）、子代理运行态（`WAITING_SUBAGENT`）、末尾 `ask_question`/`RequestFeedback` 人工阻塞、IDLE 主对话 `send_message` 未唤醒快检（`IDLE_NOT_AWAKENED`），并严格排除布尔 `false` 与中文否定短语误报。
+- **上下文健康评估、换窗代建与开局护航**：结合模型阈值与无双倍计分的污染风险研判继续自动压缩或开新对话；经用户授权后通过 `handoff`（优先继承原主对话活跃模型）一键代建新会话并投递交接单，支持 60 秒开局护航（Escort Mode）。
+- **持久红线账本、收口避坑记忆与零依赖回归单测**：按主对话在侧边产物目录隔离维护 `constraints-<main_id前8位>.md`；大任务收口时条件式提炼避坑记忆；内置纯标准库 `tests/test_inspect_main.py` 回归单测套件。
 - **严守边界不抢活**：绝不替主对话修改业务代码/配置、抢占独占浏览器或远程桌面/SSH 连接、写入父对话目录或擅自修改项目文档。
 
 ## 常用 `/btw` 话术示例
@@ -84,9 +84,11 @@ side-leader/
 │   └── AGENTS.md                          # 极简常驻规则（仅在侧边提问生效）
 └── skills/
     └── side-leader/
-        ├── SKILL.md                       # 核心监工 SOP 与命令速查
+        ├── SKILL.md                       # 核心监工 SOP、双车道分流与命令速查
         ├── references/
         │   └── templates.md               # 按需加载：派单/换窗/账本/避坑模板
         └── scripts/
             └── inspect_main.py            # 主对话透视/校准/审计/诊断/代建 CLI
+└── tests/
+    └── test_inspect_main.py               # 纯标准库回归单元测试套件
 ```

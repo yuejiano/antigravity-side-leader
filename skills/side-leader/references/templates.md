@@ -30,6 +30,10 @@
 - 明确整改动作与复测要求；
 - 重申不得丢弃的既有约束，并更新 `baseline_step`、`round + 1`、`schedule`。
 
+### 1.3 主对话处于 `RUN_STATE_IDLE` 时的唤醒核验要点
+- 若主对话处于 `RUN_STATE_IDLE`，`send_message` 可能无法自动唤醒主对话；发出派单后必须设 `15~30s` 短探测并运行 `python -B "<skill_dir>/scripts/inspect_main.py" watchdog --main-id <main_id> --sent-after-step <baseline_step>`。
+- 若诊断为 `IDLE_NOT_AWAKENED`，立即停止等待并在回复中附上可复制的短指令，提醒用户在主窗口轻推唤醒。
+
 ---
 
 ## 2. 上下文健康与换窗双维决策矩阵及建议模板
@@ -104,17 +108,17 @@
 1. **写入交接单文件（非 `--empty` 模式）**：
    - 先核对 `<side_artifact_dir>/constraints-<main_id前8位>.md`，再将交接单原文写入**侧边自身产物目录** `<side_artifact_dir>/handoff_prompt.md`（**严禁**写入父对话 `brain/<main_id>`）。
 2. **执行代建命令**：
-   - 携带交接单启动（不传 `--model` 时自动采用 `side-leader-profile.json` 中的 `preferred_handoff_model`，缺失回退 `"pro"`）：
+   - 携带交接单启动（模型优先级：`--model` 参数 > 原主对话最新活跃模型 > `side-leader-profile.json` 中的 `preferred_handoff_model` > `"pro"`）：
      ```powershell
-     python "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--model <model>]
+     python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--model <model>]
      ```
-   - 仅开空对话：`python "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --empty [--model <model>]`
+   - 仅开空对话：`python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --empty [--model <model>]`
    - 若沙盒拦截本地 HTTP 端口（连接被拒或 HTTP 403），按规范申请在沙盒外重跑该单条命令。
 3. **回报与界面提示**：
-   - 汇报 `new_conversation_id`、`title`、`model`、`project_id` 及是否已投递；**必须明确说明不会自动切换 IDE 窗口，请从左侧会话列表点入新会话**。
+   - 汇报 `new_conversation_id`、`title`、`model`、`model_source`、`project_id` 及是否已投递；**必须明确说明不会自动切换 IDE 窗口，请从左侧会话列表点入新会话**。
 4. **可选：开局护航（Escort Mode）**：
    - 对携带交接单的非空新会话，征得用户同意后设 1 次 60 秒异步短巡检（`schedule(DurationSeconds=60, TimerCondition="any")`）。
-   - 唤醒后运行 `inspect_main.py status --main-id <new_conversation_id>` 与 `inspect_main.py tail --main-id <new_conversation_id> --last 12`，核实是否读对交接文件且守住红线：若走歪立即 `send_message` 简短纠偏一次；若稳健则回报用户收工。
+   - 唤醒后运行 `python -B "<skill_dir>/scripts/inspect_main.py" status --main-id <new_conversation_id>` 与 `python -B "<skill_dir>/scripts/inspect_main.py" tail --main-id <new_conversation_id> --last 12`，核实是否读对交接文件且守住红线：若走歪立即 `send_message` 简短纠偏一次；若稳健则回报用户收工。
 
 ---
 

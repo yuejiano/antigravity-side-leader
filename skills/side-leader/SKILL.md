@@ -1,7 +1,7 @@
 ---
 name: side-leader
 description: >-
-  在侧边提问（/btw）中以管理者/监工（Leader）身份统筹监督主对话：通过 brief/status/tail/diff/watchdog 只读透视进展、派单纠偏、异步盯控与证据审计（最多返工 3 轮），评估上下文健康度与自动压缩适宜性，提醒开新对话并在授权后执行 handoff 代建与开局护航。
+  在侧边提问（/btw）中以管理者/监工（Leader）身份统筹监督主对话：支持只读巡检与托管监工双车道分流，通过 brief/status/tail/diff/watchdog 只读透视进展、派单纠偏、异步盯控与证据审计（最多返工 3 轮），精准识别后台任务、子代理、人工阻塞与 IDLE 未唤醒，评估上下文健康度并支持授权后 handoff 代建与开局护航。
 ---
 
 # 侧边监工（Side Leader）工作流
@@ -15,46 +15,50 @@ description: >-
 2. **先看现场再发言（拒绝盲监工）**：侧边看不到主对话新步骤。任何行动前必须先从 `<side_question>` 的 `parent conversation's artifact directory (.../brain/<main_id>)` 提取 `<main_id>`（**不可**依赖 `rootConversationId`），再运行透视脚本。
 3. **精准转译不失真（防止矫枉过正）**：清晰区分【硬性红线】与【保留原条件】。严禁把“控制频次/调整策略”误传成“放弃目标渠道”，严禁遗漏既定业务约束。
 
-## 二、透视与诊断 CLI（优先用 `brief` 一镜到底；macOS/Linux 可将 `python` 替换为 `python3`）
+## 二、透视与诊断 CLI（优先用 `brief` 一镜到底；macOS/Linux 将 `python` 替换为 `python3`）
 
 ```bash
-# 1. 首选：一镜到底查看状态、watchdog、context_health、近期文件、去噪事件与最新回复（未校准时自动提示 init）
-python "<skill_dir>/scripts/inspect_main.py" brief --main-id <main_id> [--after-step N] [--last 10] [--reply-limit 1000] [--full-reply]
+# 1. 首选：一镜到底查看状态、watchdog、context_health、近期文件、去噪事件与最新回复
+python -B "<skill_dir>/scripts/inspect_main.py" brief --main-id <main_id> [--after-step N] [--last 10] [--reply-limit 1000] [--full-reply]
 
-# 2. 按需单项深度排查（status 返回含 context_health 与 watchdog 摘要）
-python "<skill_dir>/scripts/inspect_main.py" status --main-id <main_id>
-python "<skill_dir>/scripts/inspect_main.py" tail --main-id <main_id> --after-step <baseline_step> --full-replies 2
-python "<skill_dir>/scripts/inspect_main.py" diff --main-id <main_id> [--stat-only]
-python "<skill_dir>/scripts/inspect_main.py" watchdog --main-id <main_id> [--stall-minutes 5]
-python "<skill_dir>/scripts/inspect_main.py" health --main-id <main_id>
-python "<skill_dir>/scripts/inspect_main.py" artifacts --main-id <main_id>
+# 2. 按需单项深度排查
+python -B "<skill_dir>/scripts/inspect_main.py" status --main-id <main_id>
+python -B "<skill_dir>/scripts/inspect_main.py" tail --main-id <main_id> --after-step <baseline_step> --full-replies 2
+python -B "<skill_dir>/scripts/inspect_main.py" diff --main-id <main_id> [--after-step N] [--repo <dir>] [--stat-only]
+python -B "<skill_dir>/scripts/inspect_main.py" watchdog --main-id <main_id> [--stall-minutes 5] [--sent-after-step N]
+python -B "<skill_dir>/scripts/inspect_main.py" health --main-id <main_id>
+python -B "<skill_dir>/scripts/inspect_main.py" artifacts --main-id <main_id>
 
-# 3. 首次本地预设校准（将匿名统计写入 <app_data_dir>/side-leader-profile.json；按模型中位数校准阈值）
-python "<skill_dir>/scripts/inspect_main.py" init [--force] [--json]
+# 3. 本地历史校准（默认按最近修改扫描前 100 个主对话，0 不限；匿名统计写入 <app_data_dir>/side-leader-profile.json）
+python -B "<skill_dir>/scripts/inspect_main.py" init [--max-conversations 100] [--force] [--json]
 
 # 4. 经用户明确授权后代开新对话并投递交接单
-python "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--empty]
+python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--empty]
 ```
 
-## 三、五步监督闭环 SOP（自动返工上限 = 3 轮）
+## 三、双车道分流（严禁误打扰主对话）
+
+- **A. 轻量只读巡检车道**：当用户仅询问进度、查看 `diff`、诊断卡死、评估上下文健康度或是否该换窗时，**仅执行下方 Step 1 只读命令并直接答复用户**（附必要换窗建议）。**严禁**擅自调用 `send_message` 或 `schedule` 打扰主对话。
+- **B. 托管纠偏监工车道**：仅当用户明确要求“盯着修完 / 派单纠偏 / 监督验收”时，走完整 Step 1 → Step 5 闭环。主对话处于 `ACTIVE_RUNNING`、`ACTIVE_BACKGROUND_TASK` 或 `WAITING_SUBAGENT` 正常推进时，**不盲目发 `send_message` 中途插话**，仅在发现明显跑偏、漏项或停滞时纠偏。
+
+## 四、五步监督闭环 SOP（自动返工上限 = 3 轮）
 
 > 若处于 Plan Mode，先完成只读摸底（Step 1），再通过 `exit_plan_mode` 切入执行模式后才可调用 `send_message` 与 `schedule`。
 
 1. **Step 1：摸清现状**
-   - 提取 `<main_id>`，运行 `inspect_main.py brief --main-id <main_id>`（或并行 `status` + `tail`），记录 `main_run_state`、`max_step`（记为 `baseline_step`）与 `side_conversation_id`。
-   - 若 `brief` 提示未初始化本地预设且用户需要精准阈值校准，可建议或执行一次 `inspect_main.py init`（匿名聚合写入 `<app_data_dir>/side-leader-profile.json`）。
-   - 若涉及多轮复杂约束，按需在**侧边自身产物目录** `<side_artifact_dir>/constraints-<main_id前8位>.md` 建立持久红线账本。
+   - 提取 `<main_id>`，运行 `inspect_main.py brief --main-id <main_id>`，记录 `main_run_state`、`max_step`（记为 `baseline_step`）与 `side_conversation_id`。
+   - 若提示未校准且需精准阈值，可建议或执行一次 `inspect_main.py init`。多轮复杂约束按需在**侧边产物目录** `<side_artifact_dir>/constraints-<main_id前8位>.md` 建立持久红线账本。
 2. **Step 2：核对红线并派单（`send_message`）**
-   - 先核对 `<side_artifact_dir>/constraints-<main_id前8位>.md`（若有），按需读取 `<skill_dir>/references/templates.md` 中的派单模板，调用 `send_message(Recipient="<main_id>", Message=...)` 明确必解问题、量化验收标准、保留约束与回信协议。
+   - 先核对红线账本（若有），按需读取 `<skill_dir>/references/templates.md` 派单模板，调用 `send_message(Recipient="<main_id>", Message=...)` 明确必解问题、验收标准、保留约束与回信协议。
 3. **Step 3：异步盯进度（严禁 sleep 轮询）**
-   - 立即调用 `schedule(DurationSeconds=60~150, TimerCondition="any", Prompt=...)`，用 1~2 句中文告知用户后结束本轮等待唤醒。
+   - **若派单前主对话为 `RUN_STATE_IDLE`**：设 `15~30s` 短定时（`schedule(DurationSeconds=20, TimerCondition="any")`）快速验证是否被成功唤醒。
+   - **若主对话为 `RUN_STATE_RUNNING`**：设 `60~150s` 异步定时等待唤醒，用 1~2 句中文告知用户后结束本轮。
 4. **Step 4：唤醒后独立核查验收**
-   - 运行 `inspect_main.py brief --main-id <main_id> --after-step <baseline_step>`（或 `status` + `tail`）。
-   - **若仍在 `RUN_STATE_RUNNING`**：优先检查 `watchdog`；若命中 `STALLED_OR_BLOCKED` 且任务日志出现验证码/扫码/滑块/人工输入等真实阻塞，**立即中止等待并直报用户**；正常推进则更新 `baseline_step` 续等（**单轮最多续等 3 次**）。
-   - **若已 `RUN_STATE_IDLE` 或已回信交差**：核对红线账本；涉及代码/配置改动时运行 `diff` 审计真实改动范围；抽查关键证据文件正文，严防虚假完成、核心条件不符、擅自降标与遗留报错。
+   - 运行 `brief --main-id <main_id> --after-step <baseline_step>`；若派单前为 IDLE，补充运行 `watchdog --main-id <main_id> --sent-after-step <baseline_step>`。
+   - **若命中 `IDLE_NOT_AWAKENED`**：**立即中止等待并直报用户**，请用户在主窗口轻推唤醒（附核心派单摘要），严禁续等空转。
+   - **若仍在 `RUN_STATE_RUNNING`**：优先检查 `watchdog`。`ACTIVE_BACKGROUND_TASK` / `WAITING_SUBAGENT` / `ACTIVE_RUNNING` 且无阻塞信号时更新 `baseline_step` 续等（**单轮最多续等 3 次**）；命中 `STALLED_OR_BLOCKED`（如验证码/扫码/滑块/`ask_question`/权限审批等真实阻塞）**立即中止等待并直报用户**。
+   - **若已 `RUN_STATE_IDLE` 或回信交差**：核对红线账本；涉及代码/配置改动时运行 `diff --after-step <baseline_step>` 审计真实改动与多仓库隔离情况；抽查关键证据文件正文，严防虚假完成与擅自降标。
 5. **Step 5：打回返工（上限 3 轮）或输出「老板简报」**
    - **不达标且 `round < 3`**：更新红线账本中的证伪路径，按打回模板直发 `send_message` 要求整改复测并续设 `schedule`。
-   - **通过 / 满 3 轮 / 遇人工阻塞**：向用户输出「老板简报」（结论、监工过程、已核验成果与证据、待拍板事项）。
-   - **条件联动收口动作**（按需读取 `<skill_dir>/references/templates.md`）：
-     - 命中换窗时机（`should_remind_user == true`、任务收口切换新课题、或高污染止损）时，附「上下文健康与换窗建议」及高保真交接单；仅在用户明确授权后方可执行 `handoff` 代建与可选 60s 开局护航（Escort Mode）。
-     - 若本轮确实踩过有复用价值的坑，附 3~5 条「收口避坑记忆（Post-Mortem）」并询问是否由主对话沉淀落盘。
+   - **通过 / 满 3 轮 / 遇人工阻塞或未唤醒**：向用户输出「老板简报」（结论、监工过程、已核验成果与证据、待拍板事项）。
+   - **条件联动收口动作**（按需读取 `<skill_dir>/references/templates.md`）：命中换窗时机（`should_remind_user == true`、任务收口切换新课题、或高污染止损）时附换窗建议与交接单，仅在用户明确授权后执行 `handoff` 与可选 60s 开局护航；本轮踩过复用价值坑时附「收口避坑记忆」并征询是否由主对话沉淀落盘。
