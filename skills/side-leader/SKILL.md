@@ -7,19 +7,19 @@ description: >-
 # 侧边监工（Side Leader）工作流
 
 当你在主对话分叉出的侧边提问（`/btw`）中工作时，你的身份是**管理者 / 监工 / Leader**。
-> 约定：`<skill_dir>` 为当前 `SKILL.md` 所在目录。模板与决策矩阵已剥离至 `<skill_dir>/references/templates.md`，**仅在派单/打回、换窗交接、红线账本或收口提炼时按需 `read_file` 读取**，日常巡检勿全量加载以节省上下文。
+> 约定：`<skill_dir>` 为当前 `SKILL.md` 所在目录（即 `.../skills/side-leader`，**包含 `skills/side-leader` 两层**，切勿误写为插件根目录导致找不到 `scripts/inspect_main.py`）。模板与决策矩阵已剥离至 `<skill_dir>/references/templates.md`，**仅在派单/打回、换窗交接、红线账本或收口提炼时按需 `read_file` 读取**，日常巡检勿全量加载以节省上下文。
 
 ## 一、三大铁律
 
-1. **严格不越权（绝不抢活）**：只读核验、派单、纠偏、打回、汇报。严禁替主对话修改业务代码/配置、抢占独占浏览器会话或远程桌面/SSH 连接、写入父对话 `brain/<main_id>` 或擅自修改项目文档/`.project-wiki/`。仅当用户明确授权“你自己直接动手/不用管主对话”，或问题与主对话完全无关时放行直办。
+1. **严格不越权（绝不抢活）**：只读核验、派单、纠偏、打回、汇报。严禁替主对话修改业务代码/配置、抢占独占浏览器会话或远程桌面/SSH 连接、写入父对话 `brain/<main_id>` 或擅自修改项目文档/`.project-wiki/`。即使用户在侧边说“用浏览器打开预览/帮我看看页面”，只要涉及启动本地预览服务或操作独占浏览器，默认仍应派单给主对话执行；仅当用户明确授权“你自己直接动手/不用管主对话”，或问题与主对话完全无关时放行直办。
 2. **先看现场再发言（拒绝盲监工）**：侧边看不到主对话新步骤。任何行动前必须先从 `<side_question>` 的 `parent conversation's artifact directory (.../brain/<main_id>)` 提取 `<main_id>`（**不可**依赖 `rootConversationId`），再运行透视脚本。
 3. **精准转译不失真（防止矫枉过正）**：清晰区分【硬性红线】与【保留原条件】。严禁把“控制频次/调整策略”误传成“放弃目标渠道”，严禁遗漏既定业务约束。
 
 ## 二、透视与诊断 CLI（优先用 `brief` 一镜到底；macOS/Linux 将 `python` 替换为 `python3`）
 
 ```bash
-# 1. 首选：一镜到底查看状态、watchdog、context_health、近期文件、去噪事件与最新回复
-python -B "<skill_dir>/scripts/inspect_main.py" brief --main-id <main_id> [--after-step N] [--last 10] [--reply-limit 1000] [--full-reply]
+# 1. 首选：一镜到底查看状态、watchdog、context_health、近期文件、去噪事件与最新回复（支持派单后唤醒快检）
+python -B "<skill_dir>/scripts/inspect_main.py" brief --main-id <main_id> [--after-step N] [--sent-after-step N] [--last 10] [--reply-limit 1000] [--full-reply]
 
 # 2. 按需单项深度排查
 python -B "<skill_dir>/scripts/inspect_main.py" status --main-id <main_id>
@@ -32,8 +32,8 @@ python -B "<skill_dir>/scripts/inspect_main.py" artifacts --main-id <main_id>
 # 3. 本地历史校准（默认按最近修改扫描前 100 个主对话，0 不限；匿名统计写入 <app_data_dir>/side-leader-profile.json）
 python -B "<skill_dir>/scripts/inspect_main.py" init [--max-conversations 100] [--force] [--json]
 
-# 4. 经用户明确授权后代开新对话并投递交接单
-python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--empty]
+# 4. 经用户明确授权后代开新对话并投递交接单（支持 --with-side 附带侧栏监工与红线账本传承）
+python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--with-side] [--side-title "..."] [--constraints-file "<path>"] [--empty]
 ```
 
 ## 三、双车道分流（严禁误打扰主对话）
@@ -50,13 +50,14 @@ python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --pr
    - 若提示未校准且需精准阈值，可建议或执行一次 `inspect_main.py init`。多轮复杂约束按需在**侧边产物目录** `<side_artifact_dir>/constraints-<main_id前8位>.md` 建立持久红线账本。
 2. **Step 2：核对红线并派单（`send_message`）**
    - 先核对红线账本（若有），按需读取 `<skill_dir>/references/templates.md` 派单模板，调用 `send_message(Recipient="<main_id>", Message=...)` 明确必解问题、验收标准、保留约束与回信协议。
-3. **Step 3：异步盯进度（严禁 sleep 轮询）**
+3. **Step 3：异步盯进度（严禁 sleep 轮询，严禁“口头定时”幻觉）**
    - **若派单前主对话为 `RUN_STATE_IDLE`**：设 `15~30s` 短定时（`schedule(DurationSeconds=20, TimerCondition="any")`）快速验证是否被成功唤醒。
    - **若主对话为 `RUN_STATE_RUNNING`**：设 `60~150s` 异步定时等待唤醒，用 1~2 句中文告知用户后结束本轮。
+   - **真定时防幻觉铁律**：仅在实际调用 `schedule(...)` 并收到后台任务回执后，才可告知用户“已设异步盯控”；20s 唤醒探测确认主对话已进入 `RUN_STATE_RUNNING` 后，**必须在本轮立即补调 `schedule(DurationSeconds=90~150, TimerCondition="any")` 再结束回复**，严禁口头声称已设定时却未调工具。
 4. **Step 4：唤醒后独立核查验收**
-   - 运行 `brief --main-id <main_id> --after-step <baseline_step>`；若派单前为 IDLE，补充运行 `watchdog --main-id <main_id> --sent-after-step <baseline_step>`。
+   - 单命令一镜到底核查：`brief --main-id <main_id> --after-step <baseline_step> [--sent-after-step <baseline_step>]`（IDLE 派单探测直接附带 `--sent-after-step`，无需再额外补跑 `watchdog`）。
    - **若命中 `IDLE_NOT_AWAKENED`**：**立即中止等待并直报用户**，请用户在主窗口轻推唤醒（附核心派单摘要），严禁续等空转。
-   - **若仍在 `RUN_STATE_RUNNING`**：优先检查 `watchdog`。`ACTIVE_BACKGROUND_TASK` / `WAITING_SUBAGENT` / `ACTIVE_RUNNING` 且无阻塞信号时更新 `baseline_step` 续等（**单轮最多续等 3 次**）；命中 `STALLED_OR_BLOCKED`（如验证码/扫码/滑块/`ask_question`/权限审批等真实阻塞）**立即中止等待并直报用户**。
+   - **若仍在 `RUN_STATE_RUNNING`**：先核对 `WATCHDOG` 诊断；命中 `STALLED_OR_BLOCKED`（如验证码/扫码/滑块/`ask_question`/权限审批等真实阻塞）**立即中止等待并直报用户**。主对话有实质推进（`max_step` 增长、或 `ACTIVE_BACKGROUND_TASK` / `WAITING_SUBAGENT`）时更新 `baseline_step` 并调用 `schedule` 续等（**单轮最多续等 5 次**）；若连续 **2 次**巡检 `max_step` 零增长且无活跃后台日志/子代理，则立即做 `watchdog` 深度排查或中止等待直报用户。
    - **若已 `RUN_STATE_IDLE` 或回信交差**：核对红线账本；涉及代码/配置改动时运行 `diff --after-step <baseline_step>` 审计真实改动与多仓库隔离情况；抽查关键证据文件正文，严防虚假完成与擅自降标。
 5. **Step 5：打回返工（上限 3 轮）或输出「老板简报」**
    - **不达标且 `round < 3`**：更新红线账本中的证伪路径，按打回模板直发 `send_message` 要求整改复测并续设 `schedule`。

@@ -492,6 +492,183 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             self.assertIn("TITLE=兜底摘要标题", out)
             self.assertIn("[WARN]", out)
 
+    def test_brief_sent_after_step_detects_idle_not_awakened(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_data = os.path.join(tmp, "appdata")
+            main_id = "44444444-4444-4444-4444-444444444444"
+            t_path = os.path.join(app_data, "brain", main_id, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(
+                t_path,
+                [
+                    {"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-16T03:00:00Z", "content": "hi"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 5, "created_at": "2026-12-16T03:01:00Z", "model": "gemini-4-neon-high", "input_tokens": 3000, "content": "done"},
+                ],
+            )
+            mock_rpc = {
+                "conversation": {
+                    "id": main_id,
+                    "annotations": {"title": "测试任务"},
+                    "state": {"summary": "", "runState": "RUN_STATE_IDLE"},
+                }
+            }
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_rpc), \
+                 mock.patch.object(im, "fetch_child_conversations", return_value={"children": [], "active_children": []}), \
+                 contextlib.redirect_stdout(buf):
+                rc = im.cmd_brief(Namespace(main_id=main_id, after_step=5, sent_after_step=5, last=10, reply_limit=500, full_reply=False))
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("WATCHDOG: IDLE_NOT_AWAKENED", out)
+            self.assertIn("[WARN]", out)
+
+    def test_transient_api_errors_excluded_from_poisoning_risk(self) -> None:
+        events_transient_only = [
+            {"type": "PLANNER_RESPONSE", "step_index": 0, "model": "gemini-4-neon-high", "input_tokens": 20000, "tool_calls": []},
+            {"type": "ERROR_MESSAGE", "step_index": 1, "error": "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available"},
+            {"type": "ERROR_MESSAGE", "step_index": 2, "content": "HTTP 429 rate limit exceeded, RESOURCE_EXHAUSTED"},
+            {"type": "ERROR_MESSAGE", "step_index": 3, "error": "Service Unavailable (code 503)"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            health_clean = im.analyze_context_health(events_transient_only, tmp)
+        self.assertEqual(health_clean["transient_api_error_count_recent"], 3)
+        self.assertEqual(health_clean["error_message_count_recent"], 0)
+        self.assertEqual(health_clean["poisoning_risk"], "LOW")
+
+        # 真实非瞬态 ERROR_MESSAGE 仍正常计入并拉高污染风险
+        events_with_real = events_transient_only + [
+            {"type": "ERROR_MESSAGE", "step_index": 4, "error": "Invalid JSON schema in tool arguments"},
+            {"type": "ERROR_MESSAGE", "step_index": 5, "error": "Tool execution failed: permission denied"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            health_real = im.analyze_context_health(events_with_real, tmp)
+        self.assertEqual(health_real["transient_api_error_count_recent"], 3)
+        self.assertEqual(health_real["error_message_count_recent"], 2)
+        self.assertEqual(health_real["poisoning_risk"], "HIGH")
+
+    def test_handoff_with_side_dry_run_success_and_graceful_degrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_data = os.path.join(tmp, "appdata")
+            main_id = "55555555-5555-5555-5555-555555555555"
+            new_main_id = "66666666-6666-6666-6666-666666666666"
+            new_side_id = "77777777-7777-7777-7777-777777777777"
+            t_path = os.path.join(app_data, "brain", main_id, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(
+                t_path,
+                [
+                    {"type": "USER_INPUT", "step_index": 0, "content": "task"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-4-neon-high", "content": "ok"},
+                ],
+            )
+            constraints_src = os.path.join(tmp, "constraints-55555555.md")
+            with open(constraints_src, "w", encoding="utf-8") as fh:
+                fh.write("# 红线\n- [ ] 不可删除主表\n")
+
+            mock_main_rpc = {
+                "conversation": {
+                    "id": main_id,
+                    "metadata": {"projectId": "proj-1", "environmentId": "env-1"},
+                    "annotations": {"title": "原任务"},
+                    "state": {"runState": "RUN_STATE_IDLE"},
+                }
+            }
+            mock_create_resp = {
+                "conversation": {
+                    "id": new_main_id,
+                    "metadata": {"projectId": "proj-1", "environmentId": "env-1", "tags": ["handoff"]},
+                    "annotations": {"title": "[续] 原任务"},
+                    "state": {"runState": "RUN_STATE_IDLE"},
+                }
+            }
+
+            def _make_args(dry_run: bool, side_prompt: str = None):
+                return Namespace(
+                    main_id=main_id,
+                    title=None,
+                    model=None,
+                    tags=None,
+                    prompt=None,
+                    prompt_file=None,
+                    empty=True,
+                    with_side=True,
+                    side_title="测试监工侧栏",
+                    side_prompt=side_prompt,
+                    side_prompt_file=None,
+                    constraints_file=constraints_src,
+                    dry_run=dry_run,
+                )
+
+            # 1) --dry-run 预览 side_plan
+            buf_dry = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 contextlib.redirect_stdout(buf_dry):
+                rc_dry = im.cmd_handoff(_make_args(dry_run=True))
+            self.assertEqual(rc_dry, 0)
+            out_dry = json.loads(buf_dry.getvalue())
+            self.assertTrue(out_dry["side_plan"]["with_side"])
+            self.assertEqual(out_dry["side_plan"]["side_title"], "测试监工侧栏")
+            self.assertEqual(out_dry["side_plan"]["rpc_methods"], ["GetConversationMetadata", "StartCascade", "UpdateConversationAnnotations"])
+
+            # 2) 成功挂载侧栏并复制红线账本到新侧栏目录（绝不写入新主对话目录）
+            ls_calls = []
+
+            def _mock_ls_ok(method, body, timeout=10):
+                ls_calls.append((method, body))
+                if method == "GetConversationMetadata":
+                    return {"metadata": {"workspaceUris": ["file:///d%3A/repo"]}}
+                if method == "StartCascade":
+                    return {"cascadeId": new_side_id, "workspaceUris": ["file:///d%3A/repo"]}
+                if method == "UpdateConversationAnnotations":
+                    return {}
+                if method == "SendUserCascadeMessage":
+                    return {"cascadeId": new_side_id}
+                return {"error": f"unexpected {method}"}
+
+            buf_ok = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_conversation_service", return_value=mock_create_resp), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_ls_ok), \
+                 contextlib.redirect_stdout(buf_ok):
+                rc_ok = im.cmd_handoff(_make_args(dry_run=False, side_prompt="准备就绪"))
+            self.assertEqual(rc_ok, 0)
+            out_ok = json.loads(buf_ok.getvalue())
+            self.assertTrue(out_ok["ok"])
+            self.assertTrue(out_ok["side_attached"])
+            self.assertEqual(out_ok["new_side_conversation_id"], new_side_id)
+            self.assertTrue(out_ok["side_prompt_sent"])
+            expected_dest = os.path.join(app_data, "brain", new_side_id, f"constraints-{new_main_id[:8]}.md")
+            self.assertEqual(out_ok["constraints_copied_to"], expected_dest)
+            self.assertTrue(os.path.isfile(expected_dest))
+            self.assertFalse(os.path.exists(os.path.join(app_data, "brain", new_main_id)))
+            start_payload = next(b for m, b in ls_calls if m == "StartCascade")
+            self.assertEqual(start_payload["trajectoryType"], "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION")
+            self.assertEqual(start_payload["source"], "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE")
+
+            # 3) 内部 RPC 失败时优雅降级保留新主对话
+            def _mock_ls_fail(method, body, timeout=10):
+                if method == "GetConversationMetadata":
+                    return {"metadata": {"workspaceUris": ["file:///d%3A/repo"]}}
+                if method == "StartCascade":
+                    return {"error": "HTTP 400: Bad Request", "detail": "simulated failure"}
+                return {}
+
+            buf_deg = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_conversation_service", return_value=mock_create_resp), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_ls_fail), \
+                 contextlib.redirect_stdout(buf_deg):
+                rc_deg = im.cmd_handoff(_make_args(dry_run=False))
+            self.assertEqual(rc_deg, 0)
+            out_deg = json.loads(buf_deg.getvalue())
+            self.assertTrue(out_deg["ok"])
+            self.assertEqual(out_deg["new_conversation_id"], new_main_id)
+            self.assertTrue(out_deg["side_requested"])
+            self.assertFalse(out_deg["side_attached"])
+            self.assertIn("StartCascade", out_deg["side_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

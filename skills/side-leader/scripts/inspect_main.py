@@ -89,14 +89,14 @@ def resolve_context(main_id_arg: Optional[str]) -> Dict[str, Any]:
     }
 
 
-def call_conversation_service(method: str, body: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
-    """调用本地 Antigravity ConversationService HTTP+JSON 接口。"""
+def _post_rpc_json(service_name: str, method: str, body: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
+    """调用本地 Antigravity Connect HTTP+JSON 服务接口。"""
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if not addr or not token:
         return {"error": "missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN"}
 
-    url = f"http://{addr}/product.v1.ConversationService/{method}"
+    url = f"http://{addr}/{service_name}/{method}"
     headers = {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
@@ -119,6 +119,16 @@ def call_conversation_service(method: str, body: Dict[str, Any], timeout: int = 
         return {"error": f"HTTP {exc.code}: {exc.reason}", "detail": body_text}
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def call_conversation_service(method: str, body: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
+    """调用本地 Antigravity ConversationService HTTP+JSON 接口。"""
+    return _post_rpc_json("product.v1.ConversationService", method, body, timeout=timeout)
+
+
+def call_language_server_service(method: str, body: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
+    """调用本地 Antigravity LanguageServerService HTTP+JSON 接口。"""
+    return _post_rpc_json("exa.language_server_pb.LanguageServerService", method, body, timeout=timeout)
 
 
 def fetch_conversation_state(conv_id: str) -> Dict[str, Any]:
@@ -421,6 +431,32 @@ def is_generic_error_signal(obj: Dict[str, Any]) -> bool:
     return any(k in low for k in direct_error_markers)
 
 
+TRANSIENT_API_ERROR_MARKERS: Tuple[str, ...] = (
+    "api error (attempt",
+    "http 503",
+    "code 503",
+    "http 429",
+    "code 429",
+    "no capacity available",
+    "resource_exhausted",
+    "transport error",
+    "service unavailable",
+    "temporarily unavailable",
+    "overloaded",
+    "rate limit exceeded",
+)
+
+
+def is_transient_api_error(obj: Dict[str, Any]) -> bool:
+    """识别模型网关/限流瞬态重试错误，避免将其误判为上下文污染。"""
+    if not isinstance(obj, dict):
+        return False
+    combined = f"{obj.get('error') or ''} {obj.get('content') or ''}".lower()
+    if not combined.strip():
+        return False
+    return any(marker in combined for marker in TRANSIENT_API_ERROR_MARKERS)
+
+
 def format_event(
     obj: Dict[str, Any],
     compact: bool = False,
@@ -691,13 +727,17 @@ def analyze_context_health(
     # 3. 上下文污染与打转信号（聚焦当前周期最近 60 条事件 & 最近 40 次工具调用）
     recent_window = cycle_events[-60:]
     error_message_count_recent = 0
+    transient_api_error_count_recent = 0
     nonzero_exit_count_recent = 0
     high_signal_error_count_recent = 0
 
     for obj in recent_window:
         ev_type = obj.get("type")
         if ev_type == "ERROR_MESSAGE":
-            error_message_count_recent += 1
+            if is_transient_api_error(obj):
+                transient_api_error_count_recent += 1
+            else:
+                error_message_count_recent += 1
         elif ev_type == "GENERIC":
             content = str(obj.get("content") or "")
             low = content.lower()
@@ -850,6 +890,7 @@ def analyze_context_health(
         "user_turns_total": user_turns_total,
         "user_turns_since_compaction": user_turns_since_compaction,
         "error_message_count_recent": error_message_count_recent,
+        "transient_api_error_count_recent": transient_api_error_count_recent,
         "nonzero_exit_count_recent": nonzero_exit_count_recent,
         "high_signal_error_count_recent": high_signal_error_count_recent,
         "repeated_edit_files_recent": repeated_edit_files_recent,
@@ -1198,6 +1239,7 @@ def cmd_brief(args: argparse.Namespace) -> int:
         conv_dir,
         raw_run_state,
         active_children=child_info.get("active_children"),
+        sent_after_step=getattr(args, "sent_after_step", None),
     )
     collected = collect_timeline_and_replies(
         events,
@@ -1418,11 +1460,16 @@ def cmd_health(args: argparse.Namespace) -> int:
     print()
 
     print("3. 上下文污染与外部状态")
+    transient_note = (
+        f"（另跳过瞬态API重试 {health['transient_api_error_count_recent']} 次，不计入污染）"
+        if health.get("transient_api_error_count_recent", 0) > 0
+        else ""
+    )
     print(
         f"- 污染风险等级: {health['poisoning_risk']} "
         f"(ERROR_MESSAGE={health['error_message_count_recent']}, "
         f"非0退出码={health['nonzero_exit_count_recent']}, "
-        f"高信号报错={health['high_signal_error_count_recent']})"
+        f"高信号报错={health['high_signal_error_count_recent']}){transient_note}"
     )
     if health["repeated_edit_files_recent"]:
         print("- 最近高频重复修改文件 (>=3次):")
@@ -1451,14 +1498,181 @@ def get_latest_planner_model(events: List[Dict[str, Any]]) -> str:
     return ""
 
 
+def _extract_workspace_uris(meta_resp: Dict[str, Any]) -> List[str]:
+    """从 GetConversationMetadata 响应中提取 workspaceUris 列表。"""
+    if not isinstance(meta_resp, dict):
+        return []
+    meta = meta_resp.get("metadata")
+    if isinstance(meta, dict) and isinstance(meta.get("workspaceUris"), list):
+        return [str(u).strip() for u in meta["workspaceUris"] if str(u).strip()]
+    return []
+
+
+def attach_side_conversation(
+    new_main_id: str,
+    brain_root: str,
+    side_title: str = "侧边监工 (Leader)",
+    side_prompt: str = "",
+    constraints_file: str = "",
+    fallback_main_id: str = "",
+) -> Dict[str, Any]:
+    """为新建主对话创建并挂载附带侧栏监工会话（失败时优雅降级返回错误信息）。"""
+    eff_title = (side_title or "").strip() or "侧边监工 (Leader)"
+    if not new_main_id:
+        return {
+            "attached": False,
+            "step": "validate",
+            "error": "empty new_main_id",
+            "side_title": eff_title,
+            "new_side_conversation_id": "",
+            "constraints_copied_to": "",
+            "side_prompt_sent": False,
+        }
+
+    meta_resp = call_language_server_service("GetConversationMetadata", {"conversationId": new_main_id}, timeout=8)
+    ws_uris = _extract_workspace_uris(meta_resp)
+    if not ws_uris and fallback_main_id:
+        fb_resp = call_language_server_service("GetConversationMetadata", {"conversationId": fallback_main_id}, timeout=8)
+        ws_uris = _extract_workspace_uris(fb_resp)
+
+    start_body: Dict[str, Any] = {
+        "source": "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE",
+        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION",
+        "baseTrajectoryIdentifier": {"cascadeId": new_main_id},
+    }
+    if ws_uris:
+        start_body["workspaceUris"] = ws_uris
+
+    start_resp = call_language_server_service("StartCascade", start_body, timeout=10)
+    if "error" in start_resp:
+        detail = f" ({start_resp['detail']})" if start_resp.get("detail") else ""
+        return {
+            "attached": False,
+            "step": "StartCascade",
+            "error": f"{start_resp['error']}{detail}",
+            "side_title": eff_title,
+            "new_side_conversation_id": "",
+            "constraints_copied_to": "",
+            "side_prompt_sent": False,
+        }
+
+    new_side_id = str(start_resp.get("cascadeId") or "").strip()
+    if not new_side_id:
+        return {
+            "attached": False,
+            "step": "StartCascade",
+            "error": "missing cascadeId in StartCascade response",
+            "side_title": eff_title,
+            "new_side_conversation_id": "",
+            "constraints_copied_to": "",
+            "side_prompt_sent": False,
+        }
+
+    ann_body: Dict[str, Any] = {
+        "cascadeId": new_main_id,
+        "mergeAnnotations": True,
+        "annotations": {
+            "sideQuestionCascadeIds": [new_side_id],
+            "sideQuestionTitles": {new_side_id: eff_title},
+        },
+    }
+    ann_resp = call_language_server_service("UpdateConversationAnnotations", ann_body, timeout=10)
+    if "error" in ann_resp:
+        detail = f" ({ann_resp['detail']})" if ann_resp.get("detail") else ""
+        return {
+            "attached": False,
+            "step": "UpdateConversationAnnotations",
+            "error": f"{ann_resp['error']}{detail}",
+            "side_title": eff_title,
+            "new_side_conversation_id": new_side_id,
+            "constraints_copied_to": "",
+            "side_prompt_sent": False,
+        }
+
+    constraints_copied_to = ""
+    warnings: List[str] = []
+    if constraints_file:
+        if os.path.isfile(constraints_file):
+            dest_dir = os.path.join(brain_root, new_side_id)
+            dest_path = os.path.join(dest_dir, f"constraints-{new_main_id[:8]}.md")
+            try:
+                os.makedirs(dest_dir, exist_ok=True)
+                with open(constraints_file, "r", encoding="utf-8-sig") as src_fh:
+                    raw_constraints = src_fh.read()
+                with open(dest_path, "w", encoding="utf-8") as dst_fh:
+                    dst_fh.write(raw_constraints)
+                constraints_copied_to = dest_path
+            except Exception as exc:
+                warnings.append(f"复制红线账本失败: {exc}")
+        else:
+            warnings.append(f"指定的红线账本不存在: {constraints_file}")
+
+    side_prompt_sent = False
+    if side_prompt:
+        msg_resp = call_language_server_service(
+            "SendUserCascadeMessage",
+            {"cascadeId": new_side_id, "items": [{"text": side_prompt}]},
+            timeout=10,
+        )
+        if "error" in msg_resp:
+            detail = f" ({msg_resp['detail']})" if msg_resp.get("detail") else ""
+            warnings.append(f"SendUserCascadeMessage 失败: {msg_resp['error']}{detail}")
+        else:
+            side_prompt_sent = True
+
+    out: Dict[str, Any] = {
+        "attached": True,
+        "step": "done",
+        "side_title": eff_title,
+        "new_side_conversation_id": new_side_id,
+        "constraints_copied_to": constraints_copied_to,
+        "side_prompt_sent": side_prompt_sent,
+    }
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
 def cmd_handoff(args: argparse.Namespace) -> int:
-    # 1. 校验交接单输入来源
+    # 1. 校验交接单与附带侧栏输入来源
     if args.empty and (args.prompt is not None or args.prompt_file is not None):
         print(json.dumps({"ok": False, "error": "--empty 不能与 --prompt 或 --prompt-file 同时使用"}, ensure_ascii=False, indent=2))
         return 1
     if args.prompt is not None and args.prompt_file is not None:
         print(json.dumps({"ok": False, "error": "--prompt 与 --prompt-file 请二选一"}, ensure_ascii=False, indent=2))
         return 1
+
+    with_side = bool(getattr(args, "with_side", False))
+    side_title_arg = getattr(args, "side_title", None)
+    side_prompt_arg = getattr(args, "side_prompt", None)
+    side_prompt_file = getattr(args, "side_prompt_file", None)
+    constraints_file = (getattr(args, "constraints_file", None) or "").strip()
+
+    if side_prompt_arg is not None and side_prompt_file is not None:
+        print(json.dumps({"ok": False, "error": "--side-prompt 与 --side-prompt-file 请二选一"}, ensure_ascii=False, indent=2))
+        return 1
+    if not with_side and (
+        side_title_arg is not None
+        or side_prompt_arg is not None
+        or side_prompt_file is not None
+        or constraints_file
+    ):
+        print(json.dumps({"ok": False, "error": "使用 --side-title / --side-prompt / --side-prompt-file / --constraints-file 时请同时开启 --with-side"}, ensure_ascii=False, indent=2))
+        return 1
+
+    side_prompt_text = ""
+    if with_side:
+        if side_prompt_file is not None:
+            try:
+                with open(side_prompt_file, "r", encoding="utf-8-sig") as fh:
+                    side_prompt_text = fh.read().strip()
+            except Exception as exc:
+                print(json.dumps({"ok": False, "error": f"读取 --side-prompt-file 失败: {exc}"}, ensure_ascii=False, indent=2))
+                return 1
+        elif side_prompt_arg is not None:
+            side_prompt_text = side_prompt_arg.strip()
+
+    eff_side_title = (side_title_arg or "").strip() or "侧边监工 (Leader)"
 
     prompt_text = ""
     if not args.empty:
@@ -1576,6 +1790,17 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             dry_out["hint"] = SIDE_QUESTION_HINT
         elif isinstance(rpc_data, dict) and "error" in rpc_data:
             dry_out["main_lookup_error"] = rpc_data["error"]
+        if with_side:
+            rpc_methods = ["GetConversationMetadata", "StartCascade", "UpdateConversationAnnotations"]
+            if side_prompt_text:
+                rpc_methods.append("SendUserCascadeMessage")
+            dry_out["side_plan"] = {
+                "with_side": True,
+                "side_title": eff_side_title,
+                "constraints_file": constraints_file,
+                "has_side_prompt": bool(side_prompt_text),
+                "rpc_methods": rpc_methods,
+            }
         print(json.dumps(dry_out, ensure_ascii=False, indent=2))
         return 0
 
@@ -1597,10 +1822,12 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     new_conv = extract_conversation_obj(resp_data)
     new_meta = new_conv.get("metadata", {}) if isinstance(new_conv, dict) else {}
     new_state = new_conv.get("state", {}) if isinstance(new_conv, dict) else {}
+    new_main_id = str(new_conv.get("id") or "")
 
-    result = {
+    notice_text = "新对话已创建，不会自动切换当前界面窗口，请从左侧会话列表点入新会话。"
+    result: Dict[str, Any] = {
         "ok": True,
-        "new_conversation_id": new_conv.get("id", ""),
+        "new_conversation_id": new_main_id,
         "title": extract_conv_title(new_conv) or payload.get("title") or "",
         "model": model_val,
         "model_source": model_source,
@@ -1609,8 +1836,32 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         "tags": new_meta.get("tags") or payload.get("tags", []),
         "prompt_sent": bool(not args.empty and prompt_text),
         "run_state": new_state.get("runState", ""),
-        "notice": "新对话已创建，不会自动切换当前界面窗口，请从左侧会话列表点入新会话。",
+        "notice": notice_text,
     }
+    if with_side:
+        side_res = attach_side_conversation(
+            new_main_id=new_main_id,
+            brain_root=ctx["brain_root"],
+            side_title=eff_side_title,
+            side_prompt=side_prompt_text,
+            constraints_file=constraints_file,
+            fallback_main_id=main_id,
+        )
+        result["side_requested"] = True
+        result["side_attached"] = bool(side_res.get("attached"))
+        result["new_side_conversation_id"] = side_res.get("new_side_conversation_id", "")
+        result["side_title"] = side_res.get("side_title", eff_side_title)
+        result["constraints_copied_to"] = side_res.get("constraints_copied_to", "")
+        result["side_prompt_sent"] = bool(side_res.get("side_prompt_sent"))
+        if side_res.get("attached"):
+            result["notice"] = "新对话及附带侧栏均已创建，不会自动切换当前界面窗口，请从左侧会话列表点入新会话并在侧边栏打开监工会话。"
+        else:
+            step_lbl = str(side_res.get("step") or "").strip()
+            err_lbl = str(side_res.get("error") or "").strip()
+            result["side_error"] = f"{step_lbl}: {err_lbl}".strip(": ")
+            result["notice"] = "新对话已创建（附带侧栏挂载失败已降级保留新对话），不会自动切换当前界面窗口，请从左侧会话列表点入新会话。"
+        if side_res.get("warnings"):
+            result["side_warnings"] = side_res["warnings"]
     if side_traj:
         result["hint"] = SIDE_QUESTION_HINT
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -2649,6 +2900,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief = sub.add_parser("brief", help="一镜到底紧凑查看进度、健康度、看门狗、事件与最新回复")
     p_brief.add_argument("--main-id", default=None, help="可选：显式指定主对话 ID")
     p_brief.add_argument("--after-step", type=int, default=None, help="只看 step_index 大于此值的事件")
+    p_brief.add_argument("--sent-after-step", type=int, default=None, help="可选：派单前基线步数，用于在一镜到底中直接识别 IDLE 主对话未唤醒")
     p_brief.add_argument("--last", type=int, default=10, help="未指定 --after-step 时最多显示最近多少条事件（默认 10）")
     p_brief.add_argument("--reply-limit", type=int, default=1000, help="最新助手回复最大预览字符数（默认 1000）")
     p_brief.add_argument("--full-reply", action="store_true", help="输出完整最新助手回复，不截断")
@@ -2680,6 +2932,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_handoff.add_argument("--prompt", default=None, help="可选：直接传入交接单文本")
     p_handoff.add_argument("--prompt-file", default=None, help="可选：从 UTF-8 文件读取交接单内容")
     p_handoff.add_argument("--empty", action="store_true", help="创建空闲新对话，不发送首条消息")
+    p_handoff.add_argument("--with-side", action="store_true", help="同步为新主对话创建并挂载一个附带侧栏监工会话（实验性，失败时自动降级保留新主对话）")
+    p_handoff.add_argument("--side-title", default=None, help="可选：附带侧栏标题（默认「侧边监工 (Leader)」）")
+    p_handoff.add_argument("--side-prompt", default=None, help="可选：向附带侧栏发送首条初始化消息")
+    p_handoff.add_argument("--side-prompt-file", default=None, help="可选：从 UTF-8 文件读取附带侧栏首条初始化消息")
+    p_handoff.add_argument("--constraints-file", default=None, help="可选：将旧红线账本自动复制到新侧栏产物目录")
     p_handoff.add_argument("--dry-run", action="store_true", help="仅预览请求 URL 与 JSON payload，不实际创建对话")
     p_handoff.set_defaults(func=cmd_handoff)
 

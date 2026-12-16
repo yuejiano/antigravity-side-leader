@@ -31,8 +31,10 @@
 - 重申不得丢弃的既有约束，并更新 `baseline_step`、`round + 1`、`schedule`。
 
 ### 1.3 主对话处于 `RUN_STATE_IDLE` 时的唤醒核验要点
-- 若主对话处于 `RUN_STATE_IDLE`，`send_message` 可能无法自动唤醒主对话；发出派单后必须设 `15~30s` 短探测并运行 `python -B "<skill_dir>/scripts/inspect_main.py" watchdog --main-id <main_id> --sent-after-step <baseline_step>`。
+- 若主对话处于 `RUN_STATE_IDLE`，`send_message` 可能无法自动唤醒主对话；发出派单后必须设 `15~30s` 短探测，唤醒后直接单命令运行：
+  `python -B "<skill_dir>/scripts/inspect_main.py" brief --main-id <main_id> --after-step <baseline_step> --sent-after-step <baseline_step>`
 - 若诊断为 `IDLE_NOT_AWAKENED`，立即停止等待并在回复中附上可复制的短指令，提醒用户在主窗口轻推唤醒。
+- 若确认主对话已成功唤醒进入 `RUN_STATE_RUNNING`，**必须在当前回合真实调用 `schedule(DurationSeconds=90~150, TimerCondition="any")` 后**再向用户回复“已设异步盯控”，严禁口头承诺定时却未调用工具。
 
 ---
 
@@ -68,7 +70,7 @@
 - **核心判断依据**：
   1. （结合硬指标与日志软语义给出 1~3 条具体事实依据）
 - **行动建议**：（明确建议“继续当前对话”或“开新对话并直接复制下方交接单”；如检测到独占浏览器 / `ssh` / `daemon-process`，顺便提醒外部活状态衔接）
-  - （当结论为建议开新对话时，固定附带：**“需要我直接帮你开一个新对话并把交接单发过去吗？也可指定只开空对话或切换模型档位。”**）
+  - （当结论为建议开新对话时，固定附带：**“需要我直接帮你开一个新对话并把交接单发过去吗？（可顺带为新会话挂载侧栏监工并传承红线账本，也可指定只开空对话或切换模型档位。）”**）
 ```
 
 ---
@@ -110,12 +112,17 @@
 2. **执行代建命令**：
    - 携带交接单启动（模型优先级：`--model` 参数 > 原主对话最新活跃模型 > `side-leader-profile.json` 中的 `preferred_handoff_model` > `"pro"`）：
      ```powershell
+     # 标准代建（仅新建主对话）
      python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--model <model>]
+
+     # 附带侧栏监工与红线账本传承（默认推荐：新开主对话并同步挂载侧栏，失败时自动降级保留新主对话）
+     python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" --with-side --constraints-file "<side_artifact_dir>/constraints-<main_id前8位>.md" [--side-title "侧边监工 (Leader)"] [--model <model>]
      ```
-   - 仅开空对话：`python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --empty [--model <model>]`
+   - 仅开空对话：`python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --empty [--with-side] [--model <model>]`
    - 若沙盒拦截本地 HTTP 端口（连接被拒或 HTTP 403），按规范申请在沙盒外重跑该单条命令。
+   - 附带侧栏参数：`--with-side` 会自动调用 `GetConversationMetadata` → `StartCascade` → `UpdateConversationAnnotations` 挂载侧栏，并可选将旧红线账本复制到 `<brain_root>/<new_side_id>/constraints-<new_main_id前8位>.md`（严禁写入新主对话目录）；若用户需要预热消息，可传 `--side-prompt` / `--side-prompt-file`。若挂载侧栏失败会优雅降级保留新主对话，输出 `side_attached: false` 与 `side_error`。
 3. **回报与界面提示**：
-   - 汇报 `new_conversation_id`、`title`、`model`、`model_source`、`project_id` 及是否已投递；**必须明确说明不会自动切换 IDE 窗口，请从左侧会话列表点入新会话**。
+   - 汇报 `new_conversation_id`、`title`、`model`、`model_source`、`project_id` 及是否已投递；若开启 `--with-side`，同步汇报 `side_attached`、`new_side_conversation_id`、`constraints_copied_to`（或降级原因 `side_error`）。**必须明确说明不会自动切换 IDE 窗口，请从左侧会话列表点入新会话（并可在右上角/侧边 `/btw` 入口打开已挂载的监工侧栏）**。
 4. **可选：开局护航（Escort Mode）**：
    - 对携带交接单的非空新会话，征得用户同意后设 1 次 60 秒异步短巡检（`schedule(DurationSeconds=60, TimerCondition="any")`）。
    - 唤醒后运行 `python -B "<skill_dir>/scripts/inspect_main.py" status --main-id <new_conversation_id>` 与 `python -B "<skill_dir>/scripts/inspect_main.py" tail --main-id <new_conversation_id> --last 12`，核实是否读对交接文件且守住红线：若走歪立即 `send_message` 简短纠偏一次；若稳健则回报用户收工。
