@@ -291,6 +291,7 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
                 buf = io.StringIO()
                 with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
                      mock.patch.object(im, "fetch_conversation_state", return_value=mock_rpc), \
+                     mock.patch.object(im, "call_language_server_service", return_value={"error": "not found"}), \
                      contextlib.redirect_stdout(buf):
                     rc = im.cmd_handoff(args)
                 self.assertEqual(rc, 0)
@@ -609,6 +610,7 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             buf_dry = io.StringIO()
             with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
                  mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_language_server_service", return_value={"error": "not found"}), \
                  contextlib.redirect_stdout(buf_dry):
                 rc_dry = im.cmd_handoff(_make_args(dry_run=True))
             self.assertEqual(rc_dry, 0)
@@ -685,6 +687,7 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             buf_auto_dry = io.StringIO()
             with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
                  mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_language_server_service", return_value={"error": "not found"}), \
                  contextlib.redirect_stdout(buf_auto_dry):
                 rc_auto_dry = im.cmd_handoff(_make_args(dry_run=True, empty=False, prompt=handoff_text))
             self.assertEqual(rc_auto_dry, 0)
@@ -755,6 +758,247 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             out_conflict = json.loads(buf_conflict.getvalue())
             self.assertFalse(out_conflict["ok"])
             self.assertIn("--no-side-prompt", out_conflict["error"])
+
+    def test_orchestrator_detection_and_cascade_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_data = os.path.join(tmp, "appdata")
+            main_id = "88888888-8888-8888-8888-888888888888"
+            new_main_id = "99999999-9999-9999-9999-999999999999"
+            new_side_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            t_path = os.path.join(app_data, "brain", main_id, ".system_generated", "logs", "transcript_full.jsonl")
+            events = [
+                {"type": "USER_INPUT", "step_index": 0, "content": "first task"},
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-4-neon-high", "content": ""},
+                {"type": "PLANNER_RESPONSE", "step_index": 3, "model": "gemini-helium-high", "content": "done"},
+                {"type": "USER_INPUT", "step_index": 4, "content": "handoff"},
+                {"type": "PLANNER_RESPONSE", "step_index": 5, "model": "gemini-4-neon-high", "content": ""},
+                {"type": "PLANNER_RESPONSE", "step_index": 7, "model": "gemini-helium-high", "content": "executing"},
+            ]
+            write_jsonl(t_path, events)
+
+            mock_agent_spec = {
+                "builtinAgent": {
+                    "defaultAgent": {
+                        "isGoogle": False,
+                        "isInteractive": True,
+                        "surface": "AGENT_SURFACE_HUB",
+                        "planExecute": True,
+                    }
+                }
+            }
+            mock_user_config = {
+                "plannerConfig": {
+                    "declarativeMixinConfig": {"tools": [{"name": "read_file"}]},
+                    "customizationDiscoveryConfig": {"skills": {}},
+                    "toolConfig": {"runCommand": {"autoCommandConfig": {"autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"}}},
+                    "planModel": "MODEL_PLACEHOLDER_M532",
+                    "useAiCredits": False,
+                    "supportsLatexRendering": True,
+                    "planExecuteConfig": {"executionModel": "MODEL_PLACEHOLDER_M556"},
+                },
+                "executorConfig": {"useCoreDirect": True},
+            }
+            mock_steps = {
+                "steps": [
+                    {
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "userInput": {
+                            "userAgentSpec": mock_agent_spec,
+                            "userConfig": mock_user_config,
+                        },
+                    }
+                ]
+            }
+            mock_meta = {
+                "metadata": {
+                    "workspaceUris": ["file:///d%3A/Gemini/demo"],
+                    "staticConfig": None,
+                }
+            }
+            mock_main_rpc = {
+                "conversation": {
+                    "id": main_id,
+                    "metadata": {"projectId": "proj-orch", "environmentId": "env-orch"},
+                    "annotations": {"title": "原Orchestrator任务"},
+                    "state": {"runState": "RUN_STATE_IDLE"},
+                }
+            }
+
+            # 1) 探测函数必须识别 Orchestrator 且 fallback_model_name 取规划模型而非末尾执行模型
+            def _mock_probe(method, body, timeout=10):
+                if method == "GetCascadeTrajectorySteps":
+                    return mock_steps
+                if method == "GetConversationMetadata":
+                    return mock_meta
+                return {"error": f"unexpected {method}"}
+
+            with mock.patch.object(im, "call_language_server_service", side_effect=_mock_probe):
+                cfg = im.extract_source_execution_config(main_id, events)
+            self.assertTrue(cfg["plan_execute"])
+            self.assertEqual(cfg["plan_model"], "MODEL_PLACEHOLDER_M532")
+            self.assertEqual(cfg["execution_model"], "MODEL_PLACEHOLDER_M556")
+            self.assertEqual(cfg["fallback_model_name"], "gemini-4-neon-high")
+            agent_spec, compact_cc = im.build_cascade_message_config(cfg)
+            self.assertEqual(agent_spec, mock_agent_spec)
+            self.assertNotIn("declarativeMixinConfig", compact_cc["plannerConfig"])
+            self.assertNotIn("customizationDiscoveryConfig", compact_cc["plannerConfig"])
+            self.assertEqual(compact_cc["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+            self.assertEqual(compact_cc["plannerConfig"]["planExecuteConfig"]["executionModel"], "MODEL_PLACEHOLDER_M556")
+
+            def _make_args(dry_run: bool, empty: bool = False, prompt: str = "交接内容", model=None, with_side: bool = True):
+                return Namespace(
+                    main_id=main_id,
+                    title=None,
+                    model=model,
+                    tags=None,
+                    prompt=None if empty else prompt,
+                    prompt_file=None,
+                    empty=empty,
+                    with_side=with_side,
+                    side_title="侧边督导 (Leader)" if with_side else None,
+                    side_prompt=None,
+                    side_prompt_file=None,
+                    no_side_prompt=False,
+                    constraints_file="",
+                    dry_run=dry_run,
+                )
+
+            # 2) --dry-run 预览走 language_server_cascade 通道且 side_plan_execute=True
+            buf_dry = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_probe), \
+                 contextlib.redirect_stdout(buf_dry):
+                rc_dry = im.cmd_handoff(_make_args(dry_run=True))
+            self.assertEqual(rc_dry, 0)
+            out_dry = json.loads(buf_dry.getvalue())
+            self.assertEqual(out_dry["handoff_channel"], "language_server_cascade")
+            self.assertTrue(out_dry["plan_execute"])
+            self.assertEqual(out_dry["plan_model"], "MODEL_PLACEHOLDER_M532")
+            self.assertEqual(out_dry["execution_model"], "MODEL_PLACEHOLDER_M556")
+            self.assertTrue(out_dry["side_plan"]["side_plan_execute"])
+            self.assertIn("StartCascade", out_dry["rpc_methods"])
+            self.assertIn("SendUserCascadeMessage", out_dry["rpc_methods"])
+
+            # 3) 真实 Orchestrator handoff --with-side 主/侧均透传 customAgentSpec、cascadeConfig 和 planExecute=True
+            ls_calls = []
+
+            def _mock_ls_full(method, body, timeout=10):
+                ls_calls.append((method, body))
+                if method == "GetCascadeTrajectorySteps":
+                    return mock_steps
+                if method == "GetConversationMetadata":
+                    return mock_meta
+                if method == "StartCascade":
+                    if body.get("trajectoryType") == "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION":
+                        return {"cascadeId": new_side_id}
+                    return {"cascadeId": new_main_id}
+                if method == "UpdateConversationAnnotations":
+                    return {}
+                if method == "SendUserCascadeMessage":
+                    return {}
+                return {"error": f"unexpected {method}"}
+
+            buf_ok = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_ls_full), \
+                 mock.patch.object(im, "call_conversation_service") as mock_conv_svc, \
+                 contextlib.redirect_stdout(buf_ok):
+                rc_ok = im.cmd_handoff(_make_args(dry_run=False))
+            self.assertEqual(rc_ok, 0)
+            mock_conv_svc.assert_not_called()
+            out_ok = json.loads(buf_ok.getvalue())
+            self.assertTrue(out_ok["ok"])
+            self.assertEqual(out_ok["handoff_channel"], "language_server_cascade")
+            self.assertTrue(out_ok["plan_execute"])
+            self.assertEqual(out_ok["new_conversation_id"], new_main_id)
+            self.assertEqual(out_ok["new_side_conversation_id"], new_side_id)
+            self.assertTrue(out_ok["side_prompt_sent"])
+
+            main_start = next(b for m, b in ls_calls if m == "StartCascade" and b.get("trajectoryType") == "CORTEX_TRAJECTORY_TYPE_CASCADE")
+            self.assertEqual(main_start["projectEnvConfig"], {"projectId": "proj-orch", "environmentId": "env-orch"})
+            self.assertNotIn("requestedModel", main_start)
+
+            main_ann = next(b for m, b in ls_calls if m == "UpdateConversationAnnotations" and b.get("cascadeId") == new_main_id and "title" in (b.get("annotations") or {}))
+            self.assertTrue(main_ann["mergeAnnotations"])
+            self.assertTrue(main_ann["annotations"]["planExecute"])
+
+            side_ann = next(b for m, b in ls_calls if m == "UpdateConversationAnnotations" and b.get("cascadeId") == new_side_id)
+            self.assertTrue(side_ann["annotations"]["planExecute"])
+
+            main_msg = next(b for m, b in ls_calls if m == "SendUserCascadeMessage" and b.get("cascadeId") == new_main_id)
+            side_msg = next(b for m, b in ls_calls if m == "SendUserCascadeMessage" and b.get("cascadeId") == new_side_id)
+            for msg in (main_msg, side_msg):
+                self.assertEqual(msg["customAgentSpec"], mock_agent_spec)
+                self.assertEqual(msg["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+                self.assertEqual(msg["cascadeConfig"]["plannerConfig"]["planExecuteConfig"]["executionModel"], "MODEL_PLACEHOLDER_M556")
+
+            # 4) --empty + Orchestrator 只建空会话并打 planExecute 注解，不调用 SendUserCascadeMessage
+            ls_calls_empty = []
+
+            def _mock_ls_empty(method, body, timeout=10):
+                ls_calls_empty.append((method, body))
+                return _mock_ls_full(method, body, timeout=timeout)
+
+            buf_empty = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_ls_empty), \
+                 contextlib.redirect_stdout(buf_empty):
+                rc_empty = im.cmd_handoff(_make_args(dry_run=False, empty=True, with_side=False))
+            self.assertEqual(rc_empty, 0)
+            out_empty = json.loads(buf_empty.getvalue())
+            self.assertTrue(out_empty["plan_execute"])
+            self.assertFalse(out_empty["prompt_sent"])
+            self.assertFalse(any(m == "SendUserCascadeMessage" for m, _ in ls_calls_empty))
+
+            # 5) 显式 --model 覆盖 Orchestrator 继承，走 CreateConversation
+            buf_override = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_probe), \
+                 contextlib.redirect_stdout(buf_override):
+                rc_override = im.cmd_handoff(_make_args(dry_run=True, model="flash", with_side=False))
+            self.assertEqual(rc_override, 0)
+            out_override = json.loads(buf_override.getvalue())
+            self.assertEqual(out_override["handoff_channel"], "conversation_service")
+            self.assertFalse(out_override["plan_execute"])
+            self.assertEqual(out_override["payload"]["model"], "flash")
+
+            # 6) StartCascade 失败时优雅降级回 CreateConversation，且模型用规划强模型而非末尾执行模型
+            def _mock_ls_fail_start(method, body, timeout=10):
+                if method == "GetCascadeTrajectorySteps":
+                    return mock_steps
+                if method == "GetConversationMetadata":
+                    return mock_meta
+                if method == "StartCascade":
+                    return {"error": "HTTP 500: boom"}
+                return {}
+
+            fb_resp = {
+                "conversation": {
+                    "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                    "metadata": {"projectId": "proj-orch", "environmentId": "env-orch", "tags": ["handoff"]},
+                    "annotations": {"title": "[续] 原Orchestrator任务"},
+                    "state": {"runState": "RUN_STATE_RUNNING"},
+                }
+            }
+            buf_fb = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_ls_fail_start), \
+                 mock.patch.object(im, "call_conversation_service", return_value=fb_resp) as mock_fb_svc, \
+                 contextlib.redirect_stdout(buf_fb):
+                rc_fb = im.cmd_handoff(_make_args(dry_run=False, with_side=True))
+            self.assertEqual(rc_fb, 0)
+            out_fb = json.loads(buf_fb.getvalue())
+            self.assertTrue(out_fb["ok"])
+            self.assertEqual(out_fb["handoff_channel"], "conversation_service_fallback")
+            self.assertFalse(out_fb["plan_execute"])
+            self.assertEqual(out_fb["model"], "gemini-4-neon-high")
+            self.assertEqual(mock_fb_svc.call_args[0][1]["model"], "gemini-4-neon-high")
+            self.assertTrue(out_fb.get("warnings"))
 
 
 if __name__ == "__main__":

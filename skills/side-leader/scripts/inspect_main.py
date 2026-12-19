@@ -1498,6 +1498,280 @@ def get_latest_planner_model(events: List[Dict[str, Any]]) -> str:
     return ""
 
 
+def extract_planner_fallback_model(
+    events: List[Dict[str, Any]],
+    plan_execute: bool = False,
+) -> str:
+    """提取安全的回退单模型名；Orchestrator 模式下优先取每轮 USER_INPUT 后的规划模型。"""
+    if not events:
+        return ""
+    if plan_execute:
+        last_round_planner = ""
+        expecting_planner = False
+        first_planner_any = ""
+        for obj in events:
+            ev_type = obj.get("type")
+            if ev_type == "USER_INPUT":
+                expecting_planner = True
+            elif ev_type == "PLANNER_RESPONSE":
+                m = str(obj.get("model") or "").strip()
+                if not m:
+                    continue
+                if not first_planner_any:
+                    first_planner_any = m
+                if expecting_planner:
+                    last_round_planner = m
+                    expecting_planner = False
+        if last_round_planner:
+            return last_round_planner
+        if first_planner_any:
+            return first_planner_any
+    return get_latest_planner_model(events)
+
+
+def _has_effective_execution_config(cfg: Optional[Dict[str, Any]]) -> bool:
+    """判断提取到的会话执行配置是否包含可用的 agentSpec 或 plannerConfig。"""
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("plan_execute"):
+        return True
+    if isinstance(cfg.get("user_agent_spec"), dict) and cfg["user_agent_spec"]:
+        return True
+    planner_cfg = ((cfg.get("user_config") or {}).get("plannerConfig")) if isinstance(cfg.get("user_config"), dict) else None
+    if isinstance(planner_cfg, dict) and any(
+        k in planner_cfg for k in ("planModel", "planExecuteConfig", "requestedModel")
+    ):
+        return True
+    return False
+
+
+def extract_source_execution_config(
+    conv_id: str,
+    events: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """探测原会话的 Orchestrator / 模型配置（失败时静默降级）。"""
+    user_agent_spec: Optional[Dict[str, Any]] = None
+    user_config: Optional[Dict[str, Any]] = None
+    plan_execute = False
+    plan_model = ""
+    execution_model = ""
+    requested_model: Any = None
+    workspace_uris: List[str] = []
+    static_config: Any = None
+
+    if conv_id:
+        steps_resp = call_language_server_service(
+            "GetCascadeTrajectorySteps",
+            {"cascadeId": conv_id},
+            timeout=8,
+        )
+        if isinstance(steps_resp, dict) and "error" not in steps_resp:
+            steps = steps_resp.get("steps")
+            if isinstance(steps, list):
+                for step in reversed(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
+                        continue
+                    ui = step.get("userInput")
+                    if not isinstance(ui, dict):
+                        continue
+                    raw_spec = ui.get("userAgentSpec")
+                    if isinstance(raw_spec, dict) and raw_spec:
+                        user_agent_spec = raw_spec
+                    raw_cfg = ui.get("userConfig")
+                    if isinstance(raw_cfg, dict) and raw_cfg:
+                        user_config = raw_cfg
+                    break
+
+        if isinstance(user_agent_spec, dict):
+            builtin = user_agent_spec.get("builtinAgent")
+            default_agent = builtin.get("defaultAgent") if isinstance(builtin, dict) else None
+            if isinstance(default_agent, dict) and default_agent.get("planExecute") is True:
+                plan_execute = True
+
+        planner_cfg = user_config.get("plannerConfig") if isinstance(user_config, dict) else None
+        if isinstance(planner_cfg, dict):
+            plan_model = str(planner_cfg.get("planModel") or "").strip()
+            pe_cfg = planner_cfg.get("planExecuteConfig")
+            if isinstance(pe_cfg, dict):
+                execution_model = str(pe_cfg.get("executionModel") or "").strip()
+            requested_model = planner_cfg.get("requestedModel")
+
+        meta_resp = call_language_server_service(
+            "GetConversationMetadata",
+            {"conversationId": conv_id},
+            timeout=8,
+        )
+        if isinstance(meta_resp, dict) and "error" not in meta_resp:
+            workspace_uris = _extract_workspace_uris(meta_resp)
+            meta = meta_resp.get("metadata")
+            if isinstance(meta, dict):
+                static_config = meta.get("staticConfig")
+
+    fallback_model_name = extract_planner_fallback_model(events or [], plan_execute=plan_execute)
+    return {
+        "user_agent_spec": user_agent_spec,
+        "user_config": user_config,
+        "plan_execute": plan_execute,
+        "plan_model": plan_model,
+        "execution_model": execution_model,
+        "requested_model": requested_model,
+        "workspace_uris": workspace_uris,
+        "static_config": static_config,
+        "fallback_model_name": fallback_model_name,
+    }
+
+
+def build_cascade_message_config(
+    source_cfg: Optional[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """从原会话执行配置构造精简的 (customAgentSpec, cascadeConfig)。"""
+    if not _has_effective_execution_config(source_cfg):
+        return None, None
+    assert isinstance(source_cfg, dict)
+
+    raw_spec = source_cfg.get("user_agent_spec")
+    custom_agent_spec: Optional[Dict[str, Any]] = (
+        dict(raw_spec) if isinstance(raw_spec, dict) and raw_spec else None
+    )
+
+    user_config = source_cfg.get("user_config")
+    cascade_config: Optional[Dict[str, Any]] = None
+    if isinstance(user_config, dict):
+        compact_cc: Dict[str, Any] = {}
+        raw_pc = user_config.get("plannerConfig")
+        if isinstance(raw_pc, dict):
+            compact_pc: Dict[str, Any] = {}
+            for key in (
+                "planModel",
+                "planExecuteConfig",
+                "requestedModel",
+                "toolConfig",
+                "useAiCredits",
+                "supportsLatexRendering",
+            ):
+                if key in raw_pc and raw_pc[key] is not None:
+                    compact_pc[key] = raw_pc[key]
+            if compact_pc:
+                compact_cc["plannerConfig"] = compact_pc
+        if "executorConfig" in user_config and isinstance(user_config["executorConfig"], dict):
+            compact_cc["executorConfig"] = user_config["executorConfig"]
+        if compact_cc:
+            cascade_config = compact_cc
+
+    return custom_agent_spec, cascade_config
+
+
+def create_main_conversation_via_cascade(
+    workspace_uris: List[str],
+    project_id: str,
+    environment_id: str,
+    title: str,
+    tags: List[str],
+    prompt_text: str,
+    empty: bool,
+    plan_execute: bool,
+    custom_agent_spec: Optional[Dict[str, Any]] = None,
+    cascade_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """通过 LanguageServerService 组合建窗，完整保留 Orchestrator 双模型配置。"""
+    start_body: Dict[str, Any] = {
+        "source": "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE",
+        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+    }
+    if workspace_uris:
+        start_body["workspaceUris"] = workspace_uris
+    if project_id:
+        proj_env: Dict[str, Any] = {"projectId": project_id}
+        if environment_id:
+            proj_env["environmentId"] = environment_id
+        start_body["projectEnvConfig"] = proj_env
+    if tags:
+        start_body["tags"] = tags
+
+    start_resp = call_language_server_service("StartCascade", start_body, timeout=15)
+    if "error" in start_resp:
+        return {
+            "ok": False,
+            "fallback_recommended": True,
+            "step": "StartCascade",
+            "error": start_resp["error"],
+            "detail": start_resp.get("detail", ""),
+        }
+
+    new_main_id = str(start_resp.get("cascadeId") or "").strip()
+    if not new_main_id:
+        return {
+            "ok": False,
+            "fallback_recommended": True,
+            "step": "StartCascade",
+            "error": "missing cascadeId in StartCascade response",
+            "detail": "",
+        }
+
+    warnings: List[str] = []
+    annotations: Dict[str, Any] = {}
+    if title:
+        annotations["title"] = title
+    if tags:
+        annotations["tags"] = tags
+    if plan_execute:
+        annotations["planExecute"] = True
+    if annotations:
+        ann_resp = call_language_server_service(
+            "UpdateConversationAnnotations",
+            {
+                "cascadeId": new_main_id,
+                "mergeAnnotations": True,
+                "annotations": annotations,
+            },
+            timeout=10,
+        )
+        if "error" in ann_resp:
+            detail = f" ({ann_resp['detail']})" if ann_resp.get("detail") else ""
+            warnings.append(f"UpdateConversationAnnotations 失败: {ann_resp['error']}{detail}")
+
+    prompt_sent = False
+    run_state = "RUN_STATE_IDLE"
+    if not empty and prompt_text:
+        msg_body: Dict[str, Any] = {
+            "cascadeId": new_main_id,
+            "items": [{"text": prompt_text}],
+        }
+        if custom_agent_spec:
+            msg_body["customAgentSpec"] = custom_agent_spec
+        if cascade_config:
+            msg_body["cascadeConfig"] = cascade_config
+        msg_resp = call_language_server_service("SendUserCascadeMessage", msg_body, timeout=15)
+        if "error" in msg_resp:
+            return {
+                "ok": False,
+                "fallback_recommended": False,
+                "new_conversation_id": new_main_id,
+                "step": "SendUserCascadeMessage",
+                "error": msg_resp["error"],
+                "detail": msg_resp.get("detail", ""),
+                "warnings": warnings,
+            }
+        prompt_sent = True
+        run_state = "RUN_STATE_RUNNING"
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "new_conversation_id": new_main_id,
+        "title": title,
+        "project_id": project_id,
+        "environment_id": environment_id,
+        "tags": tags,
+        "prompt_sent": prompt_sent,
+        "run_state": run_state,
+    }
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
 def _extract_workspace_uris(meta_resp: Dict[str, Any]) -> List[str]:
     """从 GetConversationMetadata 响应中提取 workspaceUris 列表。"""
     if not isinstance(meta_resp, dict):
@@ -1561,6 +1835,9 @@ def attach_side_conversation(
     constraints_file: str = "",
     fallback_main_id: str = "",
     auto_side_prompt_context: Optional[Dict[str, str]] = None,
+    side_agent_spec: Optional[Dict[str, Any]] = None,
+    side_cascade_config: Optional[Dict[str, Any]] = None,
+    side_plan_execute: bool = False,
 ) -> Dict[str, Any]:
     """为新建主对话创建并挂载附带侧栏督导会话（失败时优雅降级返回错误信息）。"""
     eff_title = (side_title or "").strip() or "侧边督导 (Leader)"
@@ -1641,6 +1918,20 @@ def attach_side_conversation(
 
     constraints_copied_to = ""
     warnings: List[str] = []
+    if side_plan_execute:
+        side_ann_resp = call_language_server_service(
+            "UpdateConversationAnnotations",
+            {
+                "cascadeId": new_side_id,
+                "mergeAnnotations": True,
+                "annotations": {"planExecute": True},
+            },
+            timeout=10,
+        )
+        if "error" in side_ann_resp:
+            detail = f" ({side_ann_resp['detail']})" if side_ann_resp.get("detail") else ""
+            warnings.append(f"设置侧边 planExecute 失败: {side_ann_resp['error']}{detail}")
+
     if constraints_file:
         if os.path.isfile(constraints_file):
             dest_dir = os.path.join(brain_root, new_side_id)
@@ -1674,9 +1965,17 @@ def attach_side_conversation(
 
     side_prompt_sent = False
     if eff_side_prompt:
+        side_msg_body: Dict[str, Any] = {
+            "cascadeId": new_side_id,
+            "items": [{"text": eff_side_prompt}],
+        }
+        if side_agent_spec:
+            side_msg_body["customAgentSpec"] = side_agent_spec
+        if side_cascade_config:
+            side_msg_body["cascadeConfig"] = side_cascade_config
         msg_resp = call_language_server_service(
             "SendUserCascadeMessage",
-            {"cascadeId": new_side_id, "items": [{"text": eff_side_prompt}]},
+            side_msg_body,
             timeout=10,
         )
         if "error" in msg_resp:
@@ -1803,19 +2102,54 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     else:
         tags = [t.strip() for t in args.tags.split(",") if t.strip()]
 
-    main_latest_model = ""
+    main_events: List[Dict[str, Any]] = []
     if main_id:
         t_path = find_transcript_path(ctx["brain_root"], main_id)
         main_events, _ = load_transcript(t_path)
-        main_latest_model = get_latest_planner_model(main_events)
+
+    explicit_model = (args.model or "").strip()
+    main_exec_cfg: Dict[str, Any] = {
+        "user_agent_spec": None,
+        "user_config": None,
+        "plan_execute": False,
+        "plan_model": "",
+        "execution_model": "",
+        "requested_model": None,
+        "workspace_uris": [],
+        "static_config": None,
+        "fallback_model_name": get_latest_planner_model(main_events),
+    }
+    side_exec_cfg: Optional[Dict[str, Any]] = None
+    if not explicit_model and main_id:
+        main_exec_cfg = extract_source_execution_config(main_id, main_events)
+        if with_side and ctx.get("is_side_chat") and ctx.get("side_conversation_id"):
+            old_side_cfg = extract_source_execution_config(str(ctx["side_conversation_id"]), None)
+            if _has_effective_execution_config(old_side_cfg):
+                side_exec_cfg = old_side_cfg
+        if with_side and side_exec_cfg is None:
+            side_exec_cfg = main_exec_cfg
+
+    main_plan_execute = bool((not explicit_model) and main_exec_cfg.get("plan_execute"))
+    main_agent_spec, main_cascade_config = (
+        build_cascade_message_config(main_exec_cfg) if main_plan_execute else (None, None)
+    )
+    side_plan_execute = bool((not explicit_model) and side_exec_cfg and side_exec_cfg.get("plan_execute"))
+    side_agent_spec, side_cascade_config = (
+        build_cascade_message_config(side_exec_cfg) if (with_side and not explicit_model and side_exec_cfg) else (None, None)
+    )
+
+    main_latest_model = str(main_exec_cfg.get("fallback_model_name") or "").strip()
 
     prof_model = ""
     if isinstance(profile, dict):
         prof_model = str(profile.get("preferred_handoff_model") or "").strip()
 
-    if (args.model or "").strip():
-        model_val = args.model.strip()
+    if explicit_model:
+        model_val = explicit_model
         model_source = "arg"
+    elif main_plan_execute:
+        model_val = str(main_exec_cfg.get("plan_model") or main_latest_model or "pro")
+        model_source = "main_conversation.plan_execute"
     elif main_latest_model:
         model_val = main_latest_model
         model_source = "main_conversation.latest_model"
@@ -1826,28 +2160,90 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         model_val = "pro"
         model_source = "default"
 
-    payload: Dict[str, Any] = {
-        "model": model_val,
-    }
-    if project_id:
-        payload["projectId"] = project_id
-    if project_id and environment_id:
-        payload["environmentId"] = environment_id
-    if final_title:
-        payload["title"] = final_title
-    if tags:
-        payload["tags"] = tags
-    if not args.empty and prompt_text:
-        payload["prompt"] = [{"text": prompt_text}]
+    fallback_create_model = (
+        explicit_model
+        or main_latest_model
+        or prof_model
+        or "pro"
+    )
+    fallback_create_model_source = (
+        "arg"
+        if explicit_model
+        else (
+            "main_conversation.plan_model_fallback"
+            if main_plan_execute and main_latest_model
+            else (
+                "main_conversation.latest_model"
+                if main_latest_model
+                else ("profile.preferred_handoff_model" if prof_model else "default")
+            )
+        )
+    )
 
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() or "<ANTIGRAVITY_LS_ADDRESS>"
-    url = f"http://{addr}/product.v1.ConversationService/CreateConversation"
+    handoff_channel = "language_server_cascade" if main_plan_execute else "conversation_service"
+
+    if main_plan_execute:
+        ws_uris = list(main_exec_cfg.get("workspace_uris") or [])
+        start_payload: Dict[str, Any] = {
+            "source": "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE",
+            "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+        }
+        if ws_uris:
+            start_payload["workspaceUris"] = ws_uris
+        if project_id:
+            proj_env: Dict[str, Any] = {"projectId": project_id}
+            if environment_id:
+                proj_env["environmentId"] = environment_id
+            start_payload["projectEnvConfig"] = proj_env
+        if tags:
+            start_payload["tags"] = tags
+
+        ann_payload: Dict[str, Any] = {"planExecute": True}
+        if final_title:
+            ann_payload["title"] = final_title
+        if tags:
+            ann_payload["tags"] = tags
+
+        msg_preview: Dict[str, Any] = {}
+        if not args.empty and prompt_text:
+            msg_preview = {"items": [{"text": prompt_text}]}
+            if main_agent_spec:
+                msg_preview["customAgentSpec"] = main_agent_spec
+            if main_cascade_config:
+                msg_preview["cascadeConfig"] = main_cascade_config
+
+        payload: Dict[str, Any] = {
+            "startCascade": start_payload,
+            "annotations": ann_payload,
+        }
+        if msg_preview:
+            payload["sendMessage"] = msg_preview
+        addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() or "<ANTIGRAVITY_LS_ADDRESS>"
+        url = f"http://{addr}/exa.language_server_pb.LanguageServerService/StartCascade"
+    else:
+        payload = {
+            "model": model_val,
+        }
+        if project_id:
+            payload["projectId"] = project_id
+        if project_id and environment_id:
+            payload["environmentId"] = environment_id
+        if final_title:
+            payload["title"] = final_title
+        if tags:
+            payload["tags"] = tags
+        if not args.empty and prompt_text:
+            payload["prompt"] = [{"text": prompt_text}]
+        addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() or "<ANTIGRAVITY_LS_ADDRESS>"
+        url = f"http://{addr}/product.v1.ConversationService/CreateConversation"
 
     if args.dry_run:
         dry_out: Dict[str, Any] = {
             "ok": True,
             "dry_run": True,
             "url": url,
+            "handoff_channel": handoff_channel,
+            "plan_execute": main_plan_execute,
             "main_conversation_id": main_id,
             "model_source": model_source,
             "inherited": {
@@ -1859,6 +2255,13 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             },
             "payload": payload,
         }
+        if main_plan_execute:
+            dry_out["plan_model"] = str(main_exec_cfg.get("plan_model") or "")
+            dry_out["execution_model"] = str(main_exec_cfg.get("execution_model") or "")
+            main_rpc_methods = ["StartCascade", "UpdateConversationAnnotations"]
+            if not args.empty and prompt_text:
+                main_rpc_methods.append("SendUserCascadeMessage")
+            dry_out["rpc_methods"] = main_rpc_methods
         if side_traj:
             dry_out["hint"] = SIDE_QUESTION_HINT
         elif isinstance(rpc_data, dict) and "error" in rpc_data:
@@ -1874,6 +2277,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             dry_out["side_plan"] = {
                 "with_side": True,
                 "side_title": eff_side_title,
+                "side_plan_execute": side_plan_execute,
                 "constraints_file": constraints_file,
                 "has_side_prompt": has_side_prompt,
                 "side_prompt_source": planned_side_prompt_source,
@@ -1882,40 +2286,142 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         print(json.dumps(dry_out, ensure_ascii=False, indent=2))
         return 0
 
-    # 3. 真实调用 CreateConversation
-    resp_data = call_conversation_service("CreateConversation", payload, timeout=15)
-    if "error" in resp_data:
-        err_out: Dict[str, Any] = {
-            "ok": False,
-            "error": resp_data["error"],
-            "main_conversation_id": main_id,
-        }
-        if resp_data.get("detail"):
-            err_out["detail"] = resp_data["detail"]
-        if side_traj:
-            err_out["hint"] = SIDE_QUESTION_HINT
-        print(json.dumps(err_out, ensure_ascii=False, indent=2))
-        return 1
+    # 3. 真实创建新主对话（Orchestrator 走 StartCascade 组合，失败优雅降级 CreateConversation）
+    cascade_warnings: List[str] = []
+    if main_plan_execute:
+        casc_res = create_main_conversation_via_cascade(
+            workspace_uris=list(main_exec_cfg.get("workspace_uris") or []),
+            project_id=project_id,
+            environment_id=environment_id,
+            title=final_title,
+            tags=tags,
+            prompt_text=prompt_text,
+            empty=bool(args.empty),
+            plan_execute=True,
+            custom_agent_spec=main_agent_spec,
+            cascade_config=main_cascade_config,
+        )
+        if casc_res.get("ok"):
+            new_main_id = str(casc_res.get("new_conversation_id") or "")
+            new_title = str(casc_res.get("title") or final_title or "")
+            new_project_id = str(casc_res.get("project_id") or project_id)
+            new_env_id = str(casc_res.get("environment_id") or environment_id)
+            new_tags = list(casc_res.get("tags") or tags)
+            new_prompt_sent = bool(casc_res.get("prompt_sent"))
+            new_run_state = str(casc_res.get("run_state") or "")
+            cascade_warnings = list(casc_res.get("warnings") or [])
+        elif casc_res.get("fallback_recommended"):
+            handoff_channel = "conversation_service_fallback"
+            main_plan_execute = False
+            detail_note = f" ({casc_res['detail']})" if casc_res.get("detail") else ""
+            cascade_warnings.append(
+                f"StartCascade 建窗失败已降级 CreateConversation: {casc_res.get('error', '')}{detail_note}"
+            )
+            model_val = fallback_create_model
+            model_source = fallback_create_model_source
+            fb_payload: Dict[str, Any] = {"model": model_val}
+            if project_id:
+                fb_payload["projectId"] = project_id
+            if project_id and environment_id:
+                fb_payload["environmentId"] = environment_id
+            if final_title:
+                fb_payload["title"] = final_title
+            if tags:
+                fb_payload["tags"] = tags
+            if not args.empty and prompt_text:
+                fb_payload["prompt"] = [{"text": prompt_text}]
+            resp_data = call_conversation_service("CreateConversation", fb_payload, timeout=15)
+            if "error" in resp_data:
+                err_out: Dict[str, Any] = {
+                    "ok": False,
+                    "error": resp_data["error"],
+                    "main_conversation_id": main_id,
+                    "warnings": cascade_warnings,
+                }
+                if resp_data.get("detail"):
+                    err_out["detail"] = resp_data["detail"]
+                if side_traj:
+                    err_out["hint"] = SIDE_QUESTION_HINT
+                print(json.dumps(err_out, ensure_ascii=False, indent=2))
+                return 1
+            new_conv = extract_conversation_obj(resp_data)
+            new_meta = new_conv.get("metadata", {}) if isinstance(new_conv, dict) else {}
+            new_state = new_conv.get("state", {}) if isinstance(new_conv, dict) else {}
+            new_main_id = str(new_conv.get("id") or "")
+            new_title = extract_conv_title(new_conv) or fb_payload.get("title") or ""
+            new_project_id = new_meta.get("projectId") or fb_payload.get("projectId", "")
+            new_env_id = new_meta.get("environmentId") or fb_payload.get("environmentId", "")
+            new_tags = new_meta.get("tags") or fb_payload.get("tags", [])
+            new_prompt_sent = bool(not args.empty and prompt_text)
+            new_run_state = new_state.get("runState", "")
+            # 主对话已降级为单模型，侧栏勿再强制开启 planExecute（避免和降级后主对话脱节）
+            side_plan_execute = False
+            side_agent_spec = None
+            side_cascade_config = None
+        else:
+            err_out = {
+                "ok": False,
+                "step": casc_res.get("step", ""),
+                "error": casc_res.get("error", "cascade handoff failed"),
+                "main_conversation_id": main_id,
+            }
+            if casc_res.get("new_conversation_id"):
+                err_out["new_conversation_id"] = casc_res["new_conversation_id"]
+            if casc_res.get("detail"):
+                err_out["detail"] = casc_res["detail"]
+            if casc_res.get("warnings"):
+                err_out["warnings"] = casc_res["warnings"]
+            if side_traj:
+                err_out["hint"] = SIDE_QUESTION_HINT
+            print(json.dumps(err_out, ensure_ascii=False, indent=2))
+            return 1
+    else:
+        resp_data = call_conversation_service("CreateConversation", payload, timeout=15)
+        if "error" in resp_data:
+            err_out = {
+                "ok": False,
+                "error": resp_data["error"],
+                "main_conversation_id": main_id,
+            }
+            if resp_data.get("detail"):
+                err_out["detail"] = resp_data["detail"]
+            if side_traj:
+                err_out["hint"] = SIDE_QUESTION_HINT
+            print(json.dumps(err_out, ensure_ascii=False, indent=2))
+            return 1
 
-    new_conv = extract_conversation_obj(resp_data)
-    new_meta = new_conv.get("metadata", {}) if isinstance(new_conv, dict) else {}
-    new_state = new_conv.get("state", {}) if isinstance(new_conv, dict) else {}
-    new_main_id = str(new_conv.get("id") or "")
+        new_conv = extract_conversation_obj(resp_data)
+        new_meta = new_conv.get("metadata", {}) if isinstance(new_conv, dict) else {}
+        new_state = new_conv.get("state", {}) if isinstance(new_conv, dict) else {}
+        new_main_id = str(new_conv.get("id") or "")
+        new_title = extract_conv_title(new_conv) or payload.get("title") or ""
+        new_project_id = new_meta.get("projectId") or payload.get("projectId", "")
+        new_env_id = new_meta.get("environmentId") or payload.get("environmentId", "")
+        new_tags = new_meta.get("tags") or payload.get("tags", [])
+        new_prompt_sent = bool(not args.empty and prompt_text)
+        new_run_state = new_state.get("runState", "")
 
     notice_text = "新对话已创建，不会自动切换当前界面窗口，请从左侧会话列表点入新会话。"
     result: Dict[str, Any] = {
         "ok": True,
         "new_conversation_id": new_main_id,
-        "title": extract_conv_title(new_conv) or payload.get("title") or "",
+        "title": new_title,
         "model": model_val,
         "model_source": model_source,
-        "project_id": new_meta.get("projectId") or payload.get("projectId", ""),
-        "environment_id": new_meta.get("environmentId") or payload.get("environmentId", ""),
-        "tags": new_meta.get("tags") or payload.get("tags", []),
-        "prompt_sent": bool(not args.empty and prompt_text),
-        "run_state": new_state.get("runState", ""),
+        "handoff_channel": handoff_channel,
+        "plan_execute": main_plan_execute,
+        "project_id": new_project_id,
+        "environment_id": new_env_id,
+        "tags": new_tags,
+        "prompt_sent": new_prompt_sent,
+        "run_state": new_run_state,
         "notice": notice_text,
     }
+    if main_plan_execute:
+        result["plan_model"] = str(main_exec_cfg.get("plan_model") or "")
+        result["execution_model"] = str(main_exec_cfg.get("execution_model") or "")
+    if cascade_warnings:
+        result["warnings"] = cascade_warnings
     if with_side:
         auto_ctx = (
             {
@@ -1934,6 +2440,9 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             constraints_file=constraints_file,
             fallback_main_id=main_id,
             auto_side_prompt_context=auto_ctx,
+            side_agent_spec=side_agent_spec,
+            side_cascade_config=side_cascade_config,
+            side_plan_execute=side_plan_execute,
         )
         result["side_requested"] = True
         result["side_attached"] = bool(side_res.get("attached"))
