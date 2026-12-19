@@ -824,16 +824,34 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
                 }
             }
 
+            mock_model_cfg = {
+                "clientModelConfigs": [
+                    {"label": "Gemini Neon (High)", "modelId": "gemini-4-neon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+                    {"label": "Gemini Carbon (High)", "modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+                    {"label": "Gemini Hydrogen (High)", "modelId": "gemini-4-hydrogen-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M525"}},
+                    {"label": "Orchestrator (Neon)", "modelId": "gemini-pro-orchestrator-neon", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M537"}},
+                    {"label": "Orchestrator (Carbon)", "modelId": "gemini-pro-orchestrator", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M667"}},
+                ]
+            }
+
             # 1) 探测函数必须识别 Orchestrator 且 fallback_model_name 取规划模型而非末尾执行模型
             def _mock_probe(method, body, timeout=10):
                 if method == "GetCascadeTrajectorySteps":
                     return mock_steps
                 if method == "GetConversationMetadata":
                     return mock_meta
+                if method == "GetCascadeModelConfigData":
+                    return mock_model_cfg
                 return {"error": f"unexpected {method}"}
 
             with mock.patch.object(im, "call_language_server_service", side_effect=_mock_probe):
                 cfg = im.extract_source_execution_config(main_id, events)
+                self.assertEqual(im.resolve_orchestrator_model_enum("MODEL_PLACEHOLDER_M532"), "MODEL_PLACEHOLDER_M537")
+                self.assertEqual(im.resolve_orchestrator_model_enum("MODEL_PLACEHOLDER_M427"), "MODEL_PLACEHOLDER_M667")
+                self.assertEqual(im.resolve_orchestrator_model_enum("MODEL_PLACEHOLDER_M537"), "MODEL_PLACEHOLDER_M537")
+                self.assertEqual(im.resolve_orchestrator_model_enum("MODEL_PLACEHOLDER_M525"), "MODEL_PLACEHOLDER_M525")
+            with mock.patch.object(im, "call_language_server_service", return_value={"error": "offline"}):
+                self.assertEqual(im.resolve_orchestrator_model_enum("MODEL_PLACEHOLDER_M532"), "MODEL_PLACEHOLDER_M532")
             self.assertTrue(cfg["plan_execute"])
             self.assertEqual(cfg["plan_model"], "MODEL_PLACEHOLDER_M532")
             self.assertEqual(cfg["execution_model"], "MODEL_PLACEHOLDER_M556")
@@ -877,10 +895,12 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             self.assertEqual(out_dry["plan_model"], "MODEL_PLACEHOLDER_M532")
             self.assertEqual(out_dry["execution_model"], "MODEL_PLACEHOLDER_M556")
             self.assertTrue(out_dry["side_plan"]["side_plan_execute"])
+            self.assertEqual(out_dry["side_plan"]["side_plan_model"], "MODEL_PLACEHOLDER_M537")
             self.assertIn("StartCascade", out_dry["rpc_methods"])
             self.assertIn("SendUserCascadeMessage", out_dry["rpc_methods"])
 
-            # 3) 真实 Orchestrator handoff --with-side 主/侧均透传 customAgentSpec、cascadeConfig 和 planExecute=True
+            # 3) 真实 Orchestrator handoff --with-side 主/侧均透传 customAgentSpec、cascadeConfig 和 planExecute=True，
+            #    且侧边动态映射为 Orchestrator 枚举 M537（不影响主会话 M532）
             ls_calls = []
 
             def _mock_ls_full(method, body, timeout=10):
@@ -889,6 +909,8 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
                     return mock_steps
                 if method == "GetConversationMetadata":
                     return mock_meta
+                if method == "GetCascadeModelConfigData":
+                    return mock_model_cfg
                 if method == "StartCascade":
                     if body.get("trajectoryType") == "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION":
                         return {"cascadeId": new_side_id}
@@ -929,10 +951,12 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
 
             main_msg = next(b for m, b in ls_calls if m == "SendUserCascadeMessage" and b.get("cascadeId") == new_main_id)
             side_msg = next(b for m, b in ls_calls if m == "SendUserCascadeMessage" and b.get("cascadeId") == new_side_id)
-            for msg in (main_msg, side_msg):
-                self.assertEqual(msg["customAgentSpec"], mock_agent_spec)
-                self.assertEqual(msg["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
-                self.assertEqual(msg["cascadeConfig"]["plannerConfig"]["planExecuteConfig"]["executionModel"], "MODEL_PLACEHOLDER_M556")
+            self.assertEqual(main_msg["customAgentSpec"], mock_agent_spec)
+            self.assertEqual(main_msg["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+            self.assertEqual(main_msg["cascadeConfig"]["plannerConfig"]["planExecuteConfig"]["executionModel"], "MODEL_PLACEHOLDER_M556")
+            self.assertEqual(side_msg["customAgentSpec"], mock_agent_spec)
+            self.assertEqual(side_msg["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M537")
+            self.assertEqual(side_msg["cascadeConfig"]["plannerConfig"]["planExecuteConfig"]["executionModel"], "MODEL_PLACEHOLDER_M556")
 
             # 4) --empty + Orchestrator 只建空会话并打 planExecute 注解，不调用 SendUserCascadeMessage
             ls_calls_empty = []

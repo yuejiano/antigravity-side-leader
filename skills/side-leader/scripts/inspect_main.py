@@ -1623,6 +1623,69 @@ def extract_source_execution_config(
     }
 
 
+def resolve_orchestrator_model_enum(plan_model_enum: str) -> str:
+    """通过 GetCascadeModelConfigData 动态将规划模型枚举映射为对应 Orchestrator 枚举（失败回退原值）。"""
+    base_enum = str(plan_model_enum or "").strip()
+    if not base_enum:
+        return ""
+    resp = call_language_server_service("GetCascadeModelConfigData", {}, timeout=8)
+    if not isinstance(resp, dict) or "error" in resp:
+        return base_enum
+    configs = resp.get("clientModelConfigs")
+    if not isinstance(configs, list) or not configs:
+        return base_enum
+
+    def _entry_enum(entry: Dict[str, Any]) -> str:
+        moa = entry.get("modelOrAlias")
+        if isinstance(moa, dict):
+            return str(moa.get("model") or "").strip()
+        return ""
+
+    src_entry: Optional[Dict[str, Any]] = None
+    orch_entries: List[Dict[str, Any]] = []
+    for entry in configs:
+        if not isinstance(entry, dict):
+            continue
+        enum_val = _entry_enum(entry)
+        label_low = str(entry.get("label") or "").lower()
+        model_id_low = str(entry.get("modelId") or "").lower()
+        if enum_val == base_enum:
+            src_entry = entry
+        if entry.get("disabled"):
+            continue
+        if "orchestrator" in label_low or "orchestrator" in model_id_low:
+            if enum_val:
+                orch_entries.append(entry)
+
+    if src_entry is None:
+        return base_enum
+
+    src_label_low = str(src_entry.get("label") or "").lower()
+    src_model_id_low = str(src_entry.get("modelId") or "").lower()
+    if "orchestrator" in src_label_low or "orchestrator" in src_model_id_low:
+        return base_enum
+
+    # 从源模型 label / modelId 提取家族词（如 gemini-4-neon-high / Gemini Neon (High) -> neon）
+    family = ""
+    m_lbl = re.match(r"^\s*gemini\s+([a-z0-9]+)\b", src_label_low)
+    if m_lbl:
+        family = m_lbl.group(1)
+    else:
+        m_id = re.match(r"^gemini-(?:[0-9.]+-)?([a-z0-9]+)-", src_model_id_low)
+        if m_id:
+            family = m_id.group(1)
+    if not family:
+        return base_enum
+
+    fam_pat = rf"(?<![a-z0-9]){re.escape(family)}(?![a-z0-9])"
+    for entry in orch_entries:
+        lbl = str(entry.get("label") or "").lower()
+        mid = str(entry.get("modelId") or "").lower()
+        if re.search(fam_pat, lbl) or re.search(fam_pat, mid):
+            return _entry_enum(entry) or base_enum
+    return base_enum
+
+
 def build_cascade_message_config(
     source_cfg: Optional[Dict[str, Any]],
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -2137,6 +2200,19 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     side_agent_spec, side_cascade_config = (
         build_cascade_message_config(side_exec_cfg) if (with_side and not explicit_model and side_exec_cfg) else (None, None)
     )
+    side_plan_model = ""
+    if side_plan_execute and isinstance(side_cascade_config, dict):
+        raw_side_pc = side_cascade_config.get("plannerConfig")
+        if isinstance(raw_side_pc, dict) and raw_side_pc.get("planModel"):
+            raw_side_plan_model = str(raw_side_pc["planModel"]).strip()
+            mapped_side_plan_model = resolve_orchestrator_model_enum(raw_side_plan_model)
+            side_plan_model = mapped_side_plan_model
+            if mapped_side_plan_model and mapped_side_plan_model != raw_side_plan_model:
+                new_side_pc = dict(raw_side_pc)
+                new_side_pc["planModel"] = mapped_side_plan_model
+                new_side_cc = dict(side_cascade_config)
+                new_side_cc["plannerConfig"] = new_side_pc
+                side_cascade_config = new_side_cc
 
     main_latest_model = str(main_exec_cfg.get("fallback_model_name") or "").strip()
 
@@ -2274,7 +2350,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             rpc_methods = ["GetConversationMetadata", "StartCascade", "UpdateConversationAnnotations"]
             if has_side_prompt:
                 rpc_methods.append("SendUserCascadeMessage")
-            dry_out["side_plan"] = {
+            side_plan_dict: Dict[str, Any] = {
                 "with_side": True,
                 "side_title": eff_side_title,
                 "side_plan_execute": side_plan_execute,
@@ -2283,6 +2359,9 @@ def cmd_handoff(args: argparse.Namespace) -> int:
                 "side_prompt_source": planned_side_prompt_source,
                 "rpc_methods": rpc_methods,
             }
+            if side_plan_model:
+                side_plan_dict["side_plan_model"] = side_plan_model
+            dry_out["side_plan"] = side_plan_dict
         print(json.dumps(dry_out, ensure_ascii=False, indent=2))
         return 0
 
