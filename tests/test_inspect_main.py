@@ -591,7 +591,7 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
                     prompt_file=None,
                     empty=True,
                     with_side=True,
-                    side_title="测试监工侧栏",
+                    side_title="测试督导侧栏",
                     side_prompt=side_prompt,
                     side_prompt_file=None,
                     constraints_file=constraints_src,
@@ -607,7 +607,7 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             self.assertEqual(rc_dry, 0)
             out_dry = json.loads(buf_dry.getvalue())
             self.assertTrue(out_dry["side_plan"]["with_side"])
-            self.assertEqual(out_dry["side_plan"]["side_title"], "测试监工侧栏")
+            self.assertEqual(out_dry["side_plan"]["side_title"], "测试督导侧栏")
             self.assertEqual(out_dry["side_plan"]["rpc_methods"], ["GetConversationMetadata", "StartCascade", "UpdateConversationAnnotations"])
 
             # 2) 成功挂载侧栏并复制红线账本到新侧栏目录（绝不写入新主对话目录）

@@ -1,4 +1,4 @@
-# 侧边监工（Side Leader）按需参考模板与决策手册
+# 侧边督导（Side Leader）按需参考模板与决策手册
 
 > 本文件为渐进式按需加载参考文档，仅在输出「任务汇报」、执行派单/打回、红线账本维护、上下文换窗与 `handoff` 代建、或收口避坑经验提炼时通过 `read_file` 读取。
 
@@ -6,7 +6,7 @@
 
 ## 1. 任务汇报与对外表达规范（面向用户，全程说人话）
 
-> 面向用户的**一切回复**（最终任务汇报、日常巡检答复、中途进度播报、换窗建议）默认服务于非技术决策者：**只讲业务事实、对话状态与下一步选项**，严禁堆砌内部状态词、代码细节或监工流水账。
+> 面向用户的**一切回复**（最终任务汇报、日常巡检答复、中途进度播报、换窗建议）默认服务于非技术决策者：**只讲业务事实、对话状态与下一步选项**，严禁堆砌内部状态词、代码细节或督导流水账。
 
 ### 1.1 禁区黑话 → 人话转译速查
 
@@ -17,7 +17,7 @@
 | `tokens`、`compaction_count`、`50,237 / 514,028` | 已用约 X 成空间 / 已经自动整理压缩过 N 次 |
 | `poisoning=LOW / MEDIUM / HIGH`、`ERROR_MESSAGE`、非 0 退出码 | 状态很清爽 / 前面有点小折腾 / 前面反复出错、思路有点乱 |
 | 变量名、配置键名、PID、`Hwnd=0`、`Job Object`、`[plan review due]`、`Post-Mortem` | 直接说明“哪个设置改了”“窗口已隐藏”“程序正常重启”“可沉淀的避坑经验” |
-| “第 1/3 轮派单”“我跑了 `brief/diff` 交叉核验” | **省略监工流水账**，直接给核实后的结果 |
+| “第 1/3 轮派单”“我跑了 `brief/diff` 交叉核验” | **省略督导流水账**，直接给核实后的结果 |
 
 > 仅当用户主动追问“把具体技术细节 / 文件路径 / 命令日志给我看”时，再按需补充对应技术明细。
 
@@ -48,7 +48,7 @@
 
 ### 2.1 任务派单 / 纠偏指令模板
 ```markdown
-【来自侧边监工（Leader）的任务派单 / 纠偏指令 | 第 X/3 轮】
+【来自侧边督导（Leader）的任务派单 / 纠偏指令 | 第 X/3 轮】
 
 1. **核心目标与本次必解问题**
    - （清晰陈述用户诉求及刚查明的问题根因）
@@ -62,7 +62,7 @@
 
 4. **交付前自检与回报协议**
    - 严禁未验证直接交差。
-   - 任务完成或遇到无法自行解决的阻塞（如需要人工扫码/过验证码/拍板）时，请调用 `send_message` 回复侧边监工 `<side_conversation_id>`，并附上关键结论与证据文件路径。
+   - 任务完成或遇到无法自行解决的阻塞（如需要人工扫码/过验证码/拍板）时，请调用 `send_message` 回复侧边督导 `<side_conversation_id>`，并附上关键结论与证据文件路径。
 ```
 
 ### 2.2 验收不通过打回返工单要点
@@ -109,7 +109,7 @@
 - **是否适合继续用**：`<✅ 可以放心继续用 / ⚠️ 勉强能用，但建议先收好关键要求 / 🚨 建议换个新对话再继续>`
 - **判断原因**：（用 1～2 句大白话说明依据，例如“空间还很充足，思路也干净”或“前面试错打回比较多，再压一次容易忘掉早期要求”）
 - **建议做法**：（明确说“继续留在当前对话”或“开新对话并直接带上交接单”；如有正在跑的后台程序、已登录浏览器页面或远程连接，顺手用大白话提醒注意衔接）
-  - （当结论为建议开新对话时，固定附带：**“需要我直接帮你开个新对话并把交接单发过去吗？（可以顺带把侧边监工也挂好，或者只开空对话。）”**）
+  - （当结论为建议开新对话时，固定附带：**“需要我直接帮你开个新对话并把交接单发过去吗？（可以顺带把侧边督导也挂好，或者只开空对话。）”**）
 ```
 
 ---
@@ -154,14 +154,14 @@
      # 标准代建（仅新建主对话）
      python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--model <model>]
 
-     # 附带侧栏监工与红线账本传承（默认推荐：新开主对话并同步挂载侧栏，失败时自动降级保留新主对话）
-     python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" --with-side --constraints-file "<side_artifact_dir>/constraints-<main_id前8位>.md" [--side-title "侧边监工 (Leader)"] [--model <model>]
+     # 附带侧栏督导与红线账本传承（默认推荐：新开主对话并同步挂载侧栏，失败时自动降级保留新主对话）
+     python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" --with-side --constraints-file "<side_artifact_dir>/constraints-<main_id前8位>.md" [--side-title "侧边督导 (Leader)"] [--model <model>]
      ```
    - 仅开空对话：`python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --empty [--with-side] [--model <model>]`
    - 若沙盒拦截本地 HTTP 端口（连接被拒或 HTTP 403），按规范申请在沙盒外重跑该单条命令。
    - 附带侧栏参数：`--with-side` 会自动调用 `GetConversationMetadata` → `StartCascade` → `UpdateConversationAnnotations` 挂载侧栏，并可选将旧红线账本复制到 `<brain_root>/<new_side_id>/constraints-<new_main_id前8位>.md`（严禁写入新主对话目录）；若用户需要预热消息，可传 `--side-prompt` / `--side-prompt-file`。若挂载侧栏失败会优雅降级保留新主对话，输出 `side_attached: false` 与 `side_error`。
 3. **回报与界面提示（说人话）**：
-   - 用通俗中文向用户说明：新对话已建好（写出**新对话标题**）、交接单**是否已发过去**、如果选了带侧边监工则说明**侧边监工是否已挂好**（若没挂上，用白话说明“侧边没挂上，不影响新对话正常用”）。**不要**直接把 `new_conversation_id`、`model_source`、`side_attached`、`constraints_copied_to` 等英文键名甩给用户（仅在用户追问时再提供）。**必须明确提醒不会自动切换窗口，请从左侧对话列表点进新对话（需要监工时点开侧边栏即可）。**
+   - 用通俗中文向用户说明：新对话已建好（写出**新对话标题**）、交接单**是否已发过去**、如果选了带侧边督导则说明**侧边督导是否已挂好**（若没挂上，用白话说明“侧边没挂上，不影响新对话正常用”）。**不要**直接把 `new_conversation_id`、`model_source`、`side_attached`、`constraints_copied_to` 等英文键名甩给用户（仅在用户追问时再提供）。**必须明确提醒不会自动切换窗口，请从左侧对话列表点进新对话（需要督导时点开侧边栏即可）。**
 4. **可选：开局护航（Escort Mode）**：
    - 对携带交接单的非空新会话，征得用户同意后设 1 次 60 秒异步短巡检（`schedule(DurationSeconds=60, TimerCondition="any")`）。
    - 唤醒后运行 `python -B "<skill_dir>/scripts/inspect_main.py" status --main-id <new_conversation_id>` 与 `python -B "<skill_dir>/scripts/inspect_main.py" tail --main-id <new_conversation_id> --last 12`，核实是否读对交接文件且守住红线：若走歪立即 `send_message` 简短纠偏一次；若稳健则回报用户收工。
@@ -174,7 +174,7 @@
 - **维护与必读时机**：首次提要求、中途纠偏、验收发现新坑时更新；每次 Step 2 派单、Step 4 验收、Step 5 打回及生成 `handoff` 交接单前必须核对。
 
 ```markdown
-# 监工持久红线账本（主对话 <main_id前8位>）
+# 督导持久红线账本（主对话 <main_id前8位>）
 
 ## 1. 硬性红线（绝不可违背）
 - [ ] ...

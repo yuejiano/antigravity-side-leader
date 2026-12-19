@@ -328,7 +328,7 @@ def clean_false_positive_text(text: str) -> str:
 
 
 def is_high_signal_generic(content: str, exclude_receipts: bool = False) -> bool:
-    """判断 GENERIC 条目是否为需要监工关注的高信号输出（自动过滤纯文件读写回执噪音）。"""
+    """判断 GENERIC 条目是否为需要督导关注的高信号输出（自动过滤纯文件读写回执噪音）。"""
     if not content:
         return False
     body = strip_generic_header(content)
@@ -1511,13 +1511,13 @@ def _extract_workspace_uris(meta_resp: Dict[str, Any]) -> List[str]:
 def attach_side_conversation(
     new_main_id: str,
     brain_root: str,
-    side_title: str = "侧边监工 (Leader)",
+    side_title: str = "侧边督导 (Leader)",
     side_prompt: str = "",
     constraints_file: str = "",
     fallback_main_id: str = "",
 ) -> Dict[str, Any]:
-    """为新建主对话创建并挂载附带侧栏监工会话（失败时优雅降级返回错误信息）。"""
-    eff_title = (side_title or "").strip() or "侧边监工 (Leader)"
+    """为新建主对话创建并挂载附带侧栏督导会话（失败时优雅降级返回错误信息）。"""
+    eff_title = (side_title or "").strip() or "侧边督导 (Leader)"
     if not new_main_id:
         return {
             "attached": False,
@@ -1672,7 +1672,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         elif side_prompt_arg is not None:
             side_prompt_text = side_prompt_arg.strip()
 
-    eff_side_title = (side_title_arg or "").strip() or "侧边监工 (Leader)"
+    eff_side_title = (side_title_arg or "").strip() or "侧边督导 (Leader)"
 
     prompt_text = ""
     if not args.empty:
@@ -1854,7 +1854,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         result["constraints_copied_to"] = side_res.get("constraints_copied_to", "")
         result["side_prompt_sent"] = bool(side_res.get("side_prompt_sent"))
         if side_res.get("attached"):
-            result["notice"] = "新对话及附带侧栏均已创建，不会自动切换当前界面窗口，请从左侧会话列表点入新会话并在侧边栏打开监工会话。"
+            result["notice"] = "新对话及附带侧栏均已创建，不会自动切换当前界面窗口，请从左侧会话列表点入新会话并在侧边栏打开督导会话。"
         else:
             step_lbl = str(side_res.get("step") or "").strip()
             err_lbl = str(side_res.get("error") or "").strip()
@@ -2932,8 +2932,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_handoff.add_argument("--prompt", default=None, help="可选：直接传入交接单文本")
     p_handoff.add_argument("--prompt-file", default=None, help="可选：从 UTF-8 文件读取交接单内容")
     p_handoff.add_argument("--empty", action="store_true", help="创建空闲新对话，不发送首条消息")
-    p_handoff.add_argument("--with-side", action="store_true", help="同步为新主对话创建并挂载一个附带侧栏监工会话（实验性，失败时自动降级保留新主对话）")
-    p_handoff.add_argument("--side-title", default=None, help="可选：附带侧栏标题（默认「侧边监工 (Leader)」）")
+    p_handoff.add_argument("--with-side", action="store_true", help="同步为新主对话创建并挂载一个附带侧栏督导会话（实验性，失败时自动降级保留新主对话）")
+    p_handoff.add_argument("--side-title", default=None, help="可选：附带侧栏标题（默认「侧边督导 (Leader)」）")
     p_handoff.add_argument("--side-prompt", default=None, help="可选：向附带侧栏发送首条初始化消息")
     p_handoff.add_argument("--side-prompt-file", default=None, help="可选：从 UTF-8 文件读取附带侧栏首条初始化消息")
     p_handoff.add_argument("--constraints-file", default=None, help="可选：将旧红线账本自动复制到新侧栏产物目录")
