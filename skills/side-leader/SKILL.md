@@ -37,8 +37,8 @@ python -B "<skill_dir>/scripts/inspect_main.py" artifacts --main-id <main_id>
 # 3. 本地历史校准（默认按最近修改扫描前 100 个主对话，0 不限；匿名统计写入 <app_data_dir>/side-leader-profile.json）
 python -B "<skill_dir>/scripts/inspect_main.py" init [--max-conversations 100] [--force] [--json]
 
-# 4. 经用户明确授权后代开新对话并投递交接单（支持 --with-side 附带侧栏督导与红线账本传承）
-python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--with-side] [--side-title "..."] [--constraints-file "<path>"] [--empty]
+# 4. 经用户明确授权后代开新对话并投递交接单（--with-side 派单时默认自动发接班指令，使新侧边接续全自动托管督导；可用 --no-side-prompt 仅挂空侧栏）
+python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--with-side] [--no-side-prompt] [--side-title "..."] [--constraints-file "<path>"] [--empty]
 ```
 
 ## 三、双车道分流（严禁误打扰主对话）
@@ -68,4 +68,4 @@ python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --pr
 5. **Step 5：打回返工（上限 3 轮）或输出「任务汇报」**
    - **不达标且 `round < 3`**：更新红线账本中的证伪路径，按打回模板直发 `send_message` 要求整改复测并续设 `schedule`。
    - **通过 / 满 3 轮 / 遇人工阻塞或未唤醒**：按 `<skill_dir>/references/templates.md` 向用户输出精简说人话的「任务汇报」，固定聚焦**结果、上下文、建议做法**，不写督导流水账、不堆专业术语。
-   - **条件联动收口动作**（按需读取 `<skill_dir>/references/templates.md`）：命中换窗时机（`should_remind_user == true`、任务收口切换新课题、或高污染止损）时，将换窗建议融入「上下文」与「建议做法」，仅在用户明确授权后执行 `handoff` 与可选 60s 开局护航；本轮踩过有复用价值的坑时，默认只在「建议做法」里用一句人话询问是否由主对话沉淀到项目文档，不主动展开长段技术复盘。
+   - **条件联动收口动作**（按需读取 `<skill_dir>/references/templates.md`）：命中换窗时机（`should_remind_user == true`、任务收口切换新课题、或高污染止损）时，将换窗建议融入「上下文」与「建议做法」，仅在用户明确授权后执行 `handoff`（带侧边换窗且新侧边已自动接班时，旧侧边交棒收工；仅当未挂侧边或侧边接班降级失败时才按需启用旧侧边 60s 开局护航）；本轮踩过有复用价值的坑时，默认只在「建议做法」里用一句人话询问是否由主对话沉淀到项目文档，不主动展开长段技术复盘。

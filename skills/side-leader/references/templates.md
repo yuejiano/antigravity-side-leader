@@ -154,16 +154,17 @@
      # 标准代建（仅新建主对话）
      python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" [--model <model>]
 
-     # 附带侧栏督导与红线账本传承（默认推荐：新开主对话并同步挂载侧栏，失败时自动降级保留新主对话）
-     python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" --with-side --constraints-file "<side_artifact_dir>/constraints-<main_id前8位>.md" [--side-title "侧边督导 (Leader)"] [--model <model>]
+     # 附带侧栏督导与红线账本传承（默认推荐：派发交接单时自动向新侧边投递接班指令并接续全自动托管督导；失败时自动降级保留新主对话）
+     python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --prompt-file "<side_artifact_dir>/handoff_prompt.md" --with-side --constraints-file "<side_artifact_dir>/constraints-<main_id前8位>.md" [--side-title "侧边督导 (Leader)"] [--no-side-prompt] [--model <model>]
      ```
    - 仅开空对话：`python -B "<skill_dir>/scripts/inspect_main.py" handoff --main-id <main_id> --empty [--with-side] [--model <model>]`
    - 若沙盒拦截本地 HTTP 端口（连接被拒或 HTTP 403），按规范申请在沙盒外重跑该单条命令。
-   - 附带侧栏参数：`--with-side` 会自动调用 `GetConversationMetadata` → `StartCascade` → `UpdateConversationAnnotations` 挂载侧栏，并可选将旧红线账本复制到 `<brain_root>/<new_side_id>/constraints-<new_main_id前8位>.md`（严禁写入新主对话目录）；若用户需要预热消息，可传 `--side-prompt` / `--side-prompt-file`。若挂载侧栏失败会优雅降级保留新主对话，输出 `side_attached: false` 与 `side_error`。
+   - 附带侧栏参数：`--with-side` 会自动调用 `GetConversationMetadata` → `StartCascade` → `UpdateConversationAnnotations` 挂载侧栏，并可选将旧红线账本复制到 `<brain_root>/<new_side_id>/constraints-<new_main_id前8位>.md`（严禁写入新主对话目录）；在非 `--empty` 派发交接单时，**默认自动调用 `SendUserCascadeMessage` 投递「侧边督导自动接班」消息**（携带新主对话 ID、交接单摘要与继承的红线账本路径），新侧边将自动接续全自动托管督导闭环；如需自定义接班内容可用 `--side-prompt` / `--side-prompt-file`，仅想挂空侧栏可加 `--no-side-prompt`。若挂载侧栏失败会优雅降级保留新主对话，输出 `side_attached: false` 与 `side_error`。
 3. **回报与界面提示（说人话）**：
-   - 用通俗中文向用户说明：新对话已建好（写出**新对话标题**）、交接单**是否已发过去**、如果选了带侧边督导则说明**侧边督导是否已挂好**（若没挂上，用白话说明“侧边没挂上，不影响新对话正常用”）。**不要**直接把 `new_conversation_id`、`model_source`、`side_attached`、`constraints_copied_to` 等英文键名甩给用户（仅在用户追问时再提供）。**必须明确提醒不会自动切换窗口，请从左侧对话列表点进新对话（需要督导时点开侧边栏即可）。**
-4. **可选：开局护航（Escort Mode）**：
-   - 对携带交接单的非空新会话，征得用户同意后设 1 次 60 秒异步短巡检（`schedule(DurationSeconds=60, TimerCondition="any")`）。
+   - 用通俗中文向用户说明：新对话已建好（写出**新对话标题**）、交接单**是否已发过去**；如果选了带侧边督导，说明**新侧边督导是否已挂好并已自动接班盯控**（若未发接班消息或没挂上，用白话说明“侧边已挂好但未自动接班 / 侧边没挂上，不影响新对话正常用”）。若新侧边已自动接班，补充告知用户“**旧窗口这边先交棒收工，切到新对话点开侧边栏就能看到后续督导汇报**”。**不要**直接把 `new_conversation_id`、`model_source`、`side_attached`、`side_prompt_source`、`constraints_copied_to` 等英文键名甩给用户（仅在用户追问时再提供）。**必须明确提醒不会自动切换窗口，请从左侧对话列表点进新对话（需要督导时点开侧边栏即可）。**
+4. **可选：旧侧边开局护航（Escort Mode）**：
+   - 若已通过 `--with-side` 让新侧边自动接班，则由新侧边接管开局复查与全程验收，**旧侧边无需重复做 60 秒跨窗护航**。
+   - 仅当未挂侧边、显式使用了 `--no-side-prompt`，或新侧边接班降级失败时，才在携带交接单的非空新会话下征得用户同意后设 1 次 60 秒异步短巡检（`schedule(DurationSeconds=60, TimerCondition="any")`）。
    - 唤醒后运行 `python -B "<skill_dir>/scripts/inspect_main.py" status --main-id <new_conversation_id>` 与 `python -B "<skill_dir>/scripts/inspect_main.py" tail --main-id <new_conversation_id> --last 12`，核实是否读对交接文件且守住红线：若走歪立即 `send_message` 简短纠偏一次；若稳健则回报用户收工。
 
 ---

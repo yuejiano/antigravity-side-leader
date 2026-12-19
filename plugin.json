@@ -2,7 +2,7 @@
   "name": "side-leader",
   "displayName": "侧边督导 (Side Leader)",
   "version": "2.3.0",
-  "description": "在侧边提问（/btw）中以管理者/督导/Leader身份运作：支持双车道分流（只读巡检不打扰 vs 托管督导闭环）、通俗「任务汇报」（聚焦结果、上下文与建议做法，屏蔽专业术语）、brief 一镜到底（含 --sent-after-step 唤醒快检）、init 本地模型校准、多仓库 diff 审计、watchdog 精准诊断、瞬态 503/429 API 重试免疫、持久红线账本、上下文健康评估与授权 handoff --with-side 附带侧栏换窗及开局护航，严禁越权抢活干。",
+  "description": "在侧边提问（/btw）中以管理者/督导/Leader身份运作：支持双车道分流（只读巡检不打扰 vs 托管督导闭环）、通俗「任务汇报」（聚焦结果、上下文与建议做法，屏蔽专业术语）、brief 一镜到底（含 --sent-after-step 唤醒快检）、init 本地模型校准、多仓库 diff 审计、watchdog 精准诊断、瞬态 503/429 API 重试免疫、持久红线账本、上下文健康评估与授权 handoff --with-side 附带侧栏换窗（派单默认自动投递接班指令并接续托管督导），严禁越权抢活干。",
   "suggestedPrompts": [
     "运行 brief 看看主对话现在的进度、健康度和最新输出，帮我验收一下有没有漏项",
     "用 diff 和 watchdog 审计主对话改了哪些文件、有没有卡死或等待人工介入",

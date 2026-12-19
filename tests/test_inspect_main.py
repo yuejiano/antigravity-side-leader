@@ -581,24 +581,31 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
                 }
             }
 
-            def _make_args(dry_run: bool, side_prompt: str = None):
+            def _make_args(
+                dry_run: bool,
+                side_prompt: str = None,
+                empty: bool = True,
+                prompt: str = None,
+                no_side_prompt: bool = False,
+            ):
                 return Namespace(
                     main_id=main_id,
                     title=None,
                     model=None,
                     tags=None,
-                    prompt=None,
+                    prompt=prompt,
                     prompt_file=None,
-                    empty=True,
+                    empty=empty,
                     with_side=True,
                     side_title="测试督导侧栏",
                     side_prompt=side_prompt,
                     side_prompt_file=None,
+                    no_side_prompt=no_side_prompt,
                     constraints_file=constraints_src,
                     dry_run=dry_run,
                 )
 
-            # 1) --dry-run 预览 side_plan
+            # 1) --empty + --with-side 的 --dry-run 预览 side_plan（不自动发接班消息）
             buf_dry = io.StringIO()
             with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
                  mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
@@ -607,6 +614,8 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             self.assertEqual(rc_dry, 0)
             out_dry = json.loads(buf_dry.getvalue())
             self.assertTrue(out_dry["side_plan"]["with_side"])
+            self.assertFalse(out_dry["side_plan"]["has_side_prompt"])
+            self.assertEqual(out_dry["side_plan"]["side_prompt_source"], "none")
             self.assertEqual(out_dry["side_plan"]["side_title"], "测试督导侧栏")
             self.assertEqual(out_dry["side_plan"]["rpc_methods"], ["GetConversationMetadata", "StartCascade", "UpdateConversationAnnotations"])
 
@@ -638,6 +647,7 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             self.assertTrue(out_ok["side_attached"])
             self.assertEqual(out_ok["new_side_conversation_id"], new_side_id)
             self.assertTrue(out_ok["side_prompt_sent"])
+            self.assertEqual(out_ok["side_prompt_source"], "custom")
             expected_dest = os.path.join(app_data, "brain", new_side_id, f"constraints-{new_main_id[:8]}.md")
             self.assertEqual(out_ok["constraints_copied_to"], expected_dest)
             self.assertTrue(os.path.isfile(expected_dest))
@@ -667,7 +677,84 @@ class TestHandoffDiffInitAndStatus(unittest.TestCase):
             self.assertEqual(out_deg["new_conversation_id"], new_main_id)
             self.assertTrue(out_deg["side_requested"])
             self.assertFalse(out_deg["side_attached"])
+            self.assertEqual(out_deg["side_prompt_source"], "none")
             self.assertIn("StartCascade", out_deg["side_error"])
+
+            # 4) 非 --empty + --with-side 的 --dry-run 自动规划接班消息
+            handoff_text = "【任务交接单】修复登录刷新异常并保持既有重试策略。"
+            buf_auto_dry = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 contextlib.redirect_stdout(buf_auto_dry):
+                rc_auto_dry = im.cmd_handoff(_make_args(dry_run=True, empty=False, prompt=handoff_text))
+            self.assertEqual(rc_auto_dry, 0)
+            out_auto_dry = json.loads(buf_auto_dry.getvalue())
+            self.assertTrue(out_auto_dry["side_plan"]["has_side_prompt"])
+            self.assertEqual(out_auto_dry["side_plan"]["side_prompt_source"], "auto")
+            self.assertIn("SendUserCascadeMessage", out_auto_dry["side_plan"]["rpc_methods"])
+
+            # 5) 非 --empty + --with-side 真实流程自动发送接班指令并包含关键上下文
+            ls_calls_auto = []
+
+            def _mock_ls_auto(method, body, timeout=10):
+                ls_calls_auto.append((method, body))
+                return _mock_ls_ok(method, body, timeout=timeout)
+
+            buf_auto = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_conversation_service", return_value=mock_create_resp), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_ls_auto), \
+                 contextlib.redirect_stdout(buf_auto):
+                rc_auto = im.cmd_handoff(_make_args(dry_run=False, empty=False, prompt=handoff_text))
+            self.assertEqual(rc_auto, 0)
+            out_auto = json.loads(buf_auto.getvalue())
+            self.assertTrue(out_auto["side_attached"])
+            self.assertTrue(out_auto["side_prompt_sent"])
+            self.assertEqual(out_auto["side_prompt_source"], "auto")
+            self.assertIn("自动接班盯控", out_auto["notice"])
+            msg_payload = next(b for m, b in ls_calls_auto if m == "SendUserCascadeMessage")
+            self.assertEqual(msg_payload["cascadeId"], new_side_id)
+            sent_text = msg_payload["items"][0]["text"]
+            self.assertIn(new_main_id, sent_text)
+            self.assertIn(handoff_text, sent_text)
+            self.assertIn(expected_dest, sent_text)
+            self.assertIn("全自动托管接续", sent_text)
+            self.assertIn("schedule", sent_text)
+
+            # 6) 非 --empty + --with-side + --no-side-prompt 跳过自动发送
+            ls_calls_no = []
+
+            def _mock_ls_no(method, body, timeout=10):
+                ls_calls_no.append((method, body))
+                return _mock_ls_ok(method, body, timeout=timeout)
+
+            buf_no = io.StringIO()
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": app_data}, clear=False), \
+                 mock.patch.object(im, "fetch_conversation_state", return_value=mock_main_rpc), \
+                 mock.patch.object(im, "call_conversation_service", return_value=mock_create_resp), \
+                 mock.patch.object(im, "call_language_server_service", side_effect=_mock_ls_no), \
+                 contextlib.redirect_stdout(buf_no):
+                rc_no = im.cmd_handoff(
+                    _make_args(dry_run=False, empty=False, prompt=handoff_text, no_side_prompt=True)
+                )
+            self.assertEqual(rc_no, 0)
+            out_no = json.loads(buf_no.getvalue())
+            self.assertTrue(out_no["side_attached"])
+            self.assertFalse(out_no["side_prompt_sent"])
+            self.assertEqual(out_no["side_prompt_source"], "none")
+            self.assertFalse(any(m == "SendUserCascadeMessage" for m, _ in ls_calls_no))
+
+            # 7) --no-side-prompt 与 --side-prompt 互斥报错
+            buf_conflict = io.StringIO()
+            with contextlib.redirect_stdout(buf_conflict):
+                rc_conflict = im.cmd_handoff(
+                    _make_args(dry_run=True, empty=False, prompt=handoff_text, side_prompt="自定义", no_side_prompt=True)
+                )
+            self.assertEqual(rc_conflict, 1)
+            out_conflict = json.loads(buf_conflict.getvalue())
+            self.assertFalse(out_conflict["ok"])
+            self.assertIn("--no-side-prompt", out_conflict["error"])
 
 
 if __name__ == "__main__":

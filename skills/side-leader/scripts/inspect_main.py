@@ -1508,6 +1508,51 @@ def _extract_workspace_uris(meta_resp: Dict[str, Any]) -> List[str]:
     return []
 
 
+def build_auto_side_prompt(
+    new_main_id: str,
+    new_main_title: str,
+    handoff_prompt: str,
+    constraints_copied_to: str = "",
+    source_main_id: str = "",
+) -> str:
+    """生成附带侧边督导的自动接班指令，使其全自动接续托管督导闭环。"""
+    max_len = 3500
+    body = (handoff_prompt or "").strip()
+    if len(body) > max_len:
+        body = (
+            body[:max_len]
+            + "\n...（交接单较长已截断，完整内容请通过 brief/tail 查看新主对话首条消息）"
+        )
+
+    title_line = new_main_title.strip() or "(未命名)"
+    source_line = f"\n- **交接来源主对话**：`{source_main_id}`" if source_main_id else ""
+    if constraints_copied_to:
+        ledger_line = (
+            f"- **已继承红线账本**：`{constraints_copied_to}`"
+            "（请优先用 `read_file` 读取核对全部红线、保留约束与证伪路径）"
+        )
+    else:
+        ledger_line = (
+            "- **红线账本**：未自动复制旧账本，请根据下方交接单中的硬性红线与保留约束，"
+            "按需在你的侧边产物目录建档跟踪。"
+        )
+
+    return (
+        "【侧边督导自动接班 | 全自动托管接续】\n\n"
+        f"- **目标新主对话 ID**：`{new_main_id}`\n"
+        f"- **新主对话标题**：{title_line}"
+        f"{source_line}\n"
+        f"{ledger_line}\n\n"
+        "### 已派发给新主对话的交接单摘要\n"
+        f"{body}\n\n"
+        "### 接班执行要求\n"
+        f"1. **立即进入托管督导闭环**：请先运行 `brief --main-id {new_main_id}` 摸清开局基线（如有已继承红线账本先读取核对）。\n"
+        "2. **开局勿打扰**：新主对话刚拿到交接单正在推进，只要正常运行且未跑偏，切勿发 `send_message` 中途插话。\n"
+        '3. **真实设异步定时持续盯控**：调用 `schedule(DurationSeconds=60~90, TimerCondition="any")` 设自动复查，再用 1～2 句大白话向用户告知“已接班就位，正在盯着新对话起步，稍后自动复查”后结束本轮。\n'
+        "4. **独立核验与闭环收口**：复查新主对话是否读对交接文件、守住红线、避开证伪路径；跑偏或漏项按规范派单纠偏（上限 3 轮）；验收通过或遇人工阻塞/未唤醒时，在本侧边栏直接向用户输出精简说人话的「任务汇报」。"
+    )
+
+
 def attach_side_conversation(
     new_main_id: str,
     brain_root: str,
@@ -1515,6 +1560,7 @@ def attach_side_conversation(
     side_prompt: str = "",
     constraints_file: str = "",
     fallback_main_id: str = "",
+    auto_side_prompt_context: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """为新建主对话创建并挂载附带侧栏督导会话（失败时优雅降级返回错误信息）。"""
     eff_title = (side_title or "").strip() or "侧边督导 (Leader)"
@@ -1527,6 +1573,7 @@ def attach_side_conversation(
             "new_side_conversation_id": "",
             "constraints_copied_to": "",
             "side_prompt_sent": False,
+            "side_prompt_source": "none",
         }
 
     meta_resp = call_language_server_service("GetConversationMetadata", {"conversationId": new_main_id}, timeout=8)
@@ -1554,6 +1601,7 @@ def attach_side_conversation(
             "new_side_conversation_id": "",
             "constraints_copied_to": "",
             "side_prompt_sent": False,
+            "side_prompt_source": "none",
         }
 
     new_side_id = str(start_resp.get("cascadeId") or "").strip()
@@ -1566,6 +1614,7 @@ def attach_side_conversation(
             "new_side_conversation_id": "",
             "constraints_copied_to": "",
             "side_prompt_sent": False,
+            "side_prompt_source": "none",
         }
 
     ann_body: Dict[str, Any] = {
@@ -1587,6 +1636,7 @@ def attach_side_conversation(
             "new_side_conversation_id": new_side_id,
             "constraints_copied_to": "",
             "side_prompt_sent": False,
+            "side_prompt_source": "none",
         }
 
     constraints_copied_to = ""
@@ -1607,11 +1657,26 @@ def attach_side_conversation(
         else:
             warnings.append(f"指定的红线账本不存在: {constraints_file}")
 
-    side_prompt_sent = False
+    eff_side_prompt = ""
+    side_prompt_source = "none"
     if side_prompt:
+        eff_side_prompt = side_prompt
+        side_prompt_source = "custom"
+    elif isinstance(auto_side_prompt_context, dict) and auto_side_prompt_context:
+        eff_side_prompt = build_auto_side_prompt(
+            new_main_id=new_main_id,
+            new_main_title=str(auto_side_prompt_context.get("new_main_title") or ""),
+            handoff_prompt=str(auto_side_prompt_context.get("handoff_prompt") or ""),
+            constraints_copied_to=constraints_copied_to,
+            source_main_id=str(auto_side_prompt_context.get("source_main_id") or ""),
+        )
+        side_prompt_source = "auto"
+
+    side_prompt_sent = False
+    if eff_side_prompt:
         msg_resp = call_language_server_service(
             "SendUserCascadeMessage",
-            {"cascadeId": new_side_id, "items": [{"text": side_prompt}]},
+            {"cascadeId": new_side_id, "items": [{"text": eff_side_prompt}]},
             timeout=10,
         )
         if "error" in msg_resp:
@@ -1627,6 +1692,7 @@ def attach_side_conversation(
         "new_side_conversation_id": new_side_id,
         "constraints_copied_to": constraints_copied_to,
         "side_prompt_sent": side_prompt_sent,
+        "side_prompt_source": side_prompt_source,
     }
     if warnings:
         out["warnings"] = warnings
@@ -1646,18 +1712,23 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     side_title_arg = getattr(args, "side_title", None)
     side_prompt_arg = getattr(args, "side_prompt", None)
     side_prompt_file = getattr(args, "side_prompt_file", None)
+    no_side_prompt = bool(getattr(args, "no_side_prompt", False))
     constraints_file = (getattr(args, "constraints_file", None) or "").strip()
 
     if side_prompt_arg is not None and side_prompt_file is not None:
         print(json.dumps({"ok": False, "error": "--side-prompt 与 --side-prompt-file 请二选一"}, ensure_ascii=False, indent=2))
         return 1
+    if no_side_prompt and (side_prompt_arg is not None or side_prompt_file is not None):
+        print(json.dumps({"ok": False, "error": "--no-side-prompt 不能与 --side-prompt 或 --side-prompt-file 同时使用"}, ensure_ascii=False, indent=2))
+        return 1
     if not with_side and (
         side_title_arg is not None
         or side_prompt_arg is not None
         or side_prompt_file is not None
+        or no_side_prompt
         or constraints_file
     ):
-        print(json.dumps({"ok": False, "error": "使用 --side-title / --side-prompt / --side-prompt-file / --constraints-file 时请同时开启 --with-side"}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": False, "error": "使用 --side-title / --side-prompt / --side-prompt-file / --no-side-prompt / --constraints-file 时请同时开启 --with-side"}, ensure_ascii=False, indent=2))
         return 1
 
     side_prompt_text = ""
@@ -1689,6 +1760,8 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         if not prompt_text:
             print(json.dumps({"ok": False, "error": "未提供非空交接单内容，请传 --prompt / --prompt-file，或显式使用 --empty"}, ensure_ascii=False, indent=2))
             return 1
+
+    will_auto_side_prompt = bool(with_side and (not args.empty) and (not side_prompt_text) and (not no_side_prompt))
 
     # 2. 解析主对话并继承 projectId / environmentId / 标题 / 活跃模型
     ctx = resolve_context(args.main_id)
@@ -1791,14 +1864,19 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         elif isinstance(rpc_data, dict) and "error" in rpc_data:
             dry_out["main_lookup_error"] = rpc_data["error"]
         if with_side:
+            planned_side_prompt_source = (
+                "custom" if side_prompt_text else ("auto" if will_auto_side_prompt else "none")
+            )
+            has_side_prompt = planned_side_prompt_source != "none"
             rpc_methods = ["GetConversationMetadata", "StartCascade", "UpdateConversationAnnotations"]
-            if side_prompt_text:
+            if has_side_prompt:
                 rpc_methods.append("SendUserCascadeMessage")
             dry_out["side_plan"] = {
                 "with_side": True,
                 "side_title": eff_side_title,
                 "constraints_file": constraints_file,
-                "has_side_prompt": bool(side_prompt_text),
+                "has_side_prompt": has_side_prompt,
+                "side_prompt_source": planned_side_prompt_source,
                 "rpc_methods": rpc_methods,
             }
         print(json.dumps(dry_out, ensure_ascii=False, indent=2))
@@ -1839,6 +1917,15 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         "notice": notice_text,
     }
     if with_side:
+        auto_ctx = (
+            {
+                "new_main_title": result["title"],
+                "handoff_prompt": prompt_text,
+                "source_main_id": main_id,
+            }
+            if will_auto_side_prompt
+            else None
+        )
         side_res = attach_side_conversation(
             new_main_id=new_main_id,
             brain_root=ctx["brain_root"],
@@ -1846,6 +1933,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             side_prompt=side_prompt_text,
             constraints_file=constraints_file,
             fallback_main_id=main_id,
+            auto_side_prompt_context=auto_ctx,
         )
         result["side_requested"] = True
         result["side_attached"] = bool(side_res.get("attached"))
@@ -1853,8 +1941,12 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         result["side_title"] = side_res.get("side_title", eff_side_title)
         result["constraints_copied_to"] = side_res.get("constraints_copied_to", "")
         result["side_prompt_sent"] = bool(side_res.get("side_prompt_sent"))
+        result["side_prompt_source"] = side_res.get("side_prompt_source", "none")
         if side_res.get("attached"):
-            result["notice"] = "新对话及附带侧栏均已创建，不会自动切换当前界面窗口，请从左侧会话列表点入新会话并在侧边栏打开督导会话。"
+            if side_res.get("side_prompt_sent"):
+                result["notice"] = "新对话及附带侧边督导均已创建并自动接班盯控，不会自动切换当前界面窗口，请从左侧会话列表点入新会话并在侧边栏查看督导进展。"
+            else:
+                result["notice"] = "新对话及附带侧栏均已创建，不会自动切换当前界面窗口，请从左侧会话列表点入新会话并在侧边栏打开督导会话。"
         else:
             step_lbl = str(side_res.get("step") or "").strip()
             err_lbl = str(side_res.get("error") or "").strip()
@@ -2932,10 +3024,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_handoff.add_argument("--prompt", default=None, help="可选：直接传入交接单文本")
     p_handoff.add_argument("--prompt-file", default=None, help="可选：从 UTF-8 文件读取交接单内容")
     p_handoff.add_argument("--empty", action="store_true", help="创建空闲新对话，不发送首条消息")
-    p_handoff.add_argument("--with-side", action="store_true", help="同步为新主对话创建并挂载一个附带侧栏督导会话（实验性，失败时自动降级保留新主对话）")
+    p_handoff.add_argument("--with-side", action="store_true", help="同步为新主对话创建并挂载附带侧栏督导会话；派发交接单（非 --empty）时默认自动发送接班指令并接续托管督导（失败时优雅降级保留新主对话）")
     p_handoff.add_argument("--side-title", default=None, help="可选：附带侧栏标题（默认「侧边督导 (Leader)」）")
-    p_handoff.add_argument("--side-prompt", default=None, help="可选：向附带侧栏发送首条初始化消息")
-    p_handoff.add_argument("--side-prompt-file", default=None, help="可选：从 UTF-8 文件读取附带侧栏首条初始化消息")
+    p_handoff.add_argument("--side-prompt", default=None, help="可选：自定义向附带侧栏发送的首条接班消息（覆盖默认自动接班指令）")
+    p_handoff.add_argument("--side-prompt-file", default=None, help="可选：从 UTF-8 文件读取自定义附带侧栏首条接班消息")
+    p_handoff.add_argument("--no-side-prompt", action="store_true", help="与 --with-side 配合：禁用自动发送侧边督导接班消息，仅挂载空侧栏")
     p_handoff.add_argument("--constraints-file", default=None, help="可选：将旧红线账本自动复制到新侧栏产物目录")
     p_handoff.add_argument("--dry-run", action="store_true", help="仅预览请求 URL 与 JSON payload，不实际创建对话")
     p_handoff.set_defaults(func=cmd_handoff)
