@@ -51,6 +51,7 @@ python3 -B "$HOME/.gemini/config/plugins/side-leader/skills/side-leader/scripts/
 
 ## 核心特性
 
+- **通俗「任务汇报」与去术语表达**：面向用户的所有回复（日常巡检、中途播报、换窗建议与最终收口）统一使用「任务汇报」，固定聚焦**结果、上下文、建议做法**三大重心，默认屏蔽内部状态词、工程术语与监工流水账；技术细节与避坑经验仅在用户追问或确认沉淀时按需展开。
 - **双车道分流与渐进式披露**：`rules/AGENTS.md`（≤12 行）常驻极简；`SKILL.md` 明确区分**轻量只读巡检车道**（只看现场答复，严禁打扰主对话）与**托管纠偏监工车道**（Step 1→5 闭环，正常运行中不盲目插话）；大段模板与决策矩阵抽离至 `references/templates.md` 按需加载。
 - **一镜到底 `brief` 命令**：单次调用紧凑汇总 `MAIN/RUN_STATE/MAX_STEP`、`watchdog`、`context_health`、近期涉及文件（最多 10 个）、去噪高信号事件与最新助手回复预览（`annotations.title` 为空时自动兜底 `state.summary`）；支持 `--sent-after-step` 单命令直接快检 IDLE 主对话是否未被唤醒。
 - **本地历史首次校准 `init`**：纯本地只读扫描历史日志（支持 `--max-conversations` 默认按最近修改扫前 100 个主对话，`0` 不限），将匿名聚合统计（按模型校准自动压缩阈值中位数、推荐 `handoff` 模型档位、常用外部活状态工具、正常编辑频次基线、工作流语言/Git/Wiki 特征）写入 `<app_data_dir>/side-leader-profile.json`，绝不污染插件源码或泄露对话隐私。
@@ -86,7 +87,7 @@ side-leader/
     └── side-leader/
         ├── SKILL.md                       # 核心监工 SOP、双车道分流与命令速查
         ├── references/
-        │   └── templates.md               # 按需加载：派单/换窗/账本/避坑模板
+        │   └── templates.md               # 按需加载：任务汇报/派单/换窗/账本/避坑模板
         └── scripts/
             └── inspect_main.py            # 主对话透视/校准/审计/诊断/代建 CLI
 └── tests/
